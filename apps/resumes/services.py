@@ -1432,11 +1432,205 @@ def evaluate_education_relevance(
 
     return 75.0 if not req_lower else 50.0
 
+def has_valid_extraction_cache(record) -> bool:
+    if record is None:
+        return False
+    redacted_data = getattr(record, 'redacted_data', None)
+    if not isinstance(redacted_data, dict) or redacted_data.get("schema_version") != "2.2":
+        return False
+    if not (getattr(record, 'redacted_text', None) or "").strip():
+        return False
+    has_structured = bool(
+        getattr(record, 'extracted_skills', None)
+        or getattr(record, 'extracted_education', None)
+        or redacted_data.get("skills")
+        or redacted_data.get("education")
+        or redacted_data.get("experience")
+    )
+    return has_structured
+
+
+def extract_and_redact_resume_record(
+    record,
+    *,
+    candidate_code: str,
+    applicant_info: dict | None = None,
+    cached_bytes: bytes | None = None,
+) -> dict:
+    """
+    Runs text extraction (when needed), AI Call #1 (analyze_resume_with_gemini) with
+    deterministic fallback/merging, and input-stage PII redaction for either a
+    profile ApplicantResume or an application Resume.
+    """
+    applicant_info = applicant_info or {}
+    extracted_text = (record.extracted_text or "").strip()
+    if not extracted_text:
+        if cached_bytes is not None:
+            extracted_text = extract_text_from_file(cached_bytes, filename=record.original_filename)
+        elif record.file:
+            try:
+                record.file.open('rb')
+                extracted_text = extract_text_from_file(record.file, filename=record.original_filename)
+            finally:
+                try:
+                    record.file.close()
+                except Exception:
+                    pass
+
+    pre_redacted_for_ai = redact_raw_resume_text(extracted_text, applicant_info)
+    gemini_data = analyze_resume_with_gemini(pre_redacted_for_ai)
+
+    det_skills = extract_skills_from_text(extracted_text)
+    det_licenses = extract_licenses_from_text(pre_redacted_for_ai)
+    det_education = extract_education_from_text(pre_redacted_for_ai)
+    det_exp_years = extract_experience_years(pre_redacted_for_ai)
+    det_units = parse_resume_evidence_units(
+        pre_redacted_for_ai,
+        extracted_skills=det_skills,
+        licenses=det_licenses,
+    )
+    det_projects = (det_units.get("project", []) + det_units.get("awards", []))[:8]
+
+    if gemini_data:
+        ai_skills = gemini_data.get("skills", []) or []
+        skills = list(dict.fromkeys(ai_skills + det_skills))
+        ai_licenses = gemini_data.get("licenses_and_certifications", []) or []
+        licenses = list(dict.fromkeys(ai_licenses + det_licenses))
+        ai_edu = gemini_data.get("education", []) or []
+        education = list(dict.fromkeys(ai_edu + det_education))
+        ai_proj = gemini_data.get("projects", []) or []
+        projects = list(dict.fromkeys(ai_proj + det_projects))[:8]
+        ai_exp_years = float(gemini_data.get("total_experience_years", 0.0) or 0.0)
+        exp_years = max(ai_exp_years, det_exp_years)
+        if gemini_data.get("is_fresh_graduate", False) and exp_years == 0:
+            exp_years = 0.0
+        gemini_data["skills"] = skills
+        gemini_data["licenses_and_certifications"] = licenses
+        gemini_data["education"] = education
+        gemini_data["projects"] = projects
+        gemini_data["total_experience_years"] = exp_years
+        extraction_mode = "ai"
+    else:
+        skills = det_skills
+        licenses = det_licenses
+        education = det_education
+        exp_years = det_exp_years
+        projects = det_projects
+        extraction_mode = "deterministic"
+
+    redacted_text, redacted_profile = build_redacted_candidate_profile(
+        extracted_text=extracted_text,
+        parsed_ai_data=gemini_data,
+        candidate_code=candidate_code,
+        applicant_info=applicant_info,
+    )
+    if projects and not redacted_profile.get("projects"):
+        redacted_profile["projects"] = projects
+    if exp_years > float(redacted_profile.get("total_experience_years", 0.0) or 0.0):
+        redacted_profile["total_experience_years"] = exp_years
+    redacted_profile = redact_candidate_fields(redacted_profile, applicant_info)
+
+    clean_edu_list = [e for e in education if "[ACADEMIC INSTITUTION]" not in str(e)]
+    if not clean_edu_list and redacted_profile.get("education"):
+        clean_edu_list = [
+            e.get("credential_summary", f"{e.get('level', '')} in {e.get('field', '')}")
+            for e in redacted_profile["education"] if isinstance(e, dict)
+        ]
+
+    extracted_education = clean_edu_list + ([f"License: {l}" for l in licenses] if licenses else [])
+    return {
+        "extracted_text": extracted_text,
+        "skills": skills,
+        "education": education,
+        "extracted_education": extracted_education,
+        "licenses": licenses,
+        "projects": projects,
+        "exp_years": exp_years,
+        "redacted_text": redacted_text,
+        "redacted_profile": redacted_profile,
+        "extraction_mode": extraction_mode,
+    }
+
+
+def _applicant_info_for_user_id(user_id) -> dict:
+    from apps.accounts.models import UserRole
+
+    role_profile = (
+        UserRole.objects.select_related('user')
+        .filter(supabase_user_id=user_id)
+        .first()
+    )
+    if role_profile is None:
+        return {}
+    user = role_profile.user
+    first_name = (user.first_name or '').strip() if user else ''
+    last_name = (user.last_name or '').strip() if user else ''
+    applicant_name = f"{first_name} {last_name}".strip()
+    email = (role_profile.email or (user.email if user else '') or '').strip()
+    phone = (role_profile.phone or '').strip()
+    return {
+        "first_name": first_name,
+        "last_name": last_name,
+        "applicant_name": applicant_name,
+        "email": email,
+        "phone": phone,
+    }
+
+
+def process_profile_resume(profile_resume):
+    """
+    Pre-extracts, AI-parses (Call #1), and PII-redacts an applicant's saved profile resume once.
+    Subsequent job applications reuse this cached v2.2 extraction and jump straight to Call #2.
+    """
+    from apps.resumes.models import ProcessingStatus
+    from apps.resumes.tasks import get_cached_resume_payload
+
+    if profile_resume is None or not profile_resume.file:
+        return None
+
+    if has_valid_extraction_cache(profile_resume) and profile_resume.processing_status == ProcessingStatus.COMPLETED:
+        return profile_resume
+
+    profile_resume.processing_status = ProcessingStatus.PROCESSING
+    profile_resume.save(update_fields=['processing_status'])
+
+    cached_bytes = get_cached_resume_payload(profile_resume.pk, consume=True, kind='profile')
+    applicant_info = _applicant_info_for_user_id(profile_resume.user_id)
+
+    parsed = extract_and_redact_resume_record(
+        profile_resume,
+        candidate_code=f"PROFILE-{profile_resume.pk}",
+        applicant_info=applicant_info,
+        cached_bytes=cached_bytes,
+    )
+
+    logger.info(
+        "Profile resume extraction completed. profile_resume_id=%s mode=%s",
+        profile_resume.pk,
+        parsed["extraction_mode"],
+    )
+
+    profile_resume.extracted_text = parsed["extracted_text"]
+    profile_resume.extracted_skills = parsed["skills"]
+    profile_resume.extracted_education = parsed["extracted_education"]
+    profile_resume.extracted_experience_years = parsed["exp_years"]
+    profile_resume.redacted_text = parsed["redacted_text"]
+    profile_resume.redacted_data = parsed["redacted_profile"]
+    profile_resume.processing_status = ProcessingStatus.COMPLETED
+    profile_resume.processed_at = timezone.now()
+    profile_resume.save(update_fields=[
+        'extracted_text', 'extracted_skills', 'extracted_education',
+        'extracted_experience_years', 'redacted_text', 'redacted_data',
+        'processing_status', 'processed_at',
+    ])
+    return profile_resume
+
+
 def process_resume_and_calculate_match(application):
     """
     Comprehensive Bias-Reduced Matching Engine (TalentMatch Specification):
-    1. Extracts full clean text from resume file (PDF/DOCX/TXT).
-    2. Zero-shot Dynamic AI extraction using Gemini across all industries.
+    1. Extracts full clean text from resume file (PDF/DOCX/TXT) or reuses pre-parsed profile cache.
+    2. Zero-shot Dynamic AI extraction using Gemini across all industries (skipped when cached).
     3. Input-Stage Redaction: Strips name, email, phone, age, graduation years,
        and school prestige before scoring.
     4. 5-Component Rubric Scoring:
@@ -1449,7 +1643,7 @@ def process_resume_and_calculate_match(application):
     5. Must-Have Penalty: Missing critical required skills caps match score at 60.0%.
     6. Grounded AI Recruiter Insights with evidence verification and validator.
     """
-    from apps.resumes.models import Resume, MatchResult
+    from apps.resumes.models import ApplicantResume, ProcessingStatus, Resume, MatchResult
     from apps.resumes.tasks import get_cached_resume_payload
 
     try:
@@ -1459,22 +1653,6 @@ def process_resume_and_calculate_match(application):
 
     resume.processing_status = 'PROCESSING'
     resume.save(update_fields=['processing_status'])
-
-    extracted_text = (resume.extracted_text or "").strip()
-    if not extracted_text:
-        cached_bytes = get_cached_resume_payload(resume.pk, consume=True)
-        if cached_bytes is not None:
-            extracted_text = extract_text_from_file(cached_bytes, filename=resume.original_filename)
-        elif resume.file:
-            try:
-                resume.file.open('rb')
-                extracted_text = extract_text_from_file(resume.file, filename=resume.original_filename)
-            finally:
-                try:
-                    resume.file.close()
-                except Exception:
-                    pass
-        resume.extracted_text = extracted_text
 
     logger.info(
         "Resume evaluation started. application_id=%s job_id=%s",
@@ -1489,85 +1667,58 @@ def process_resume_and_calculate_match(application):
         "email": application.email,
         "phone": application.phone,
     }
-    # 1. Fast Local Extraction + Caching Optimization (requires schema_version == "2.2")
-    is_cached_extraction = bool(
-        resume.extracted_skills and
-        resume.redacted_data and
-        isinstance(resume.redacted_data, dict) and
-        resume.redacted_data.get("schema_version") == "2.2" and
-        resume.redacted_text
-    )
 
-    if is_cached_extraction:
+    # If linked to a profile resume that finished parsing while queued, pull its cached v2.2 parse.
+    source_profile = None
+    if resume.source_profile_resume_id:
+        source_profile = ApplicantResume.objects.filter(pk=resume.source_profile_resume_id).first()
+        if not has_valid_extraction_cache(resume) and has_valid_extraction_cache(source_profile):
+            resume.extracted_text = source_profile.extracted_text
+            resume.extracted_skills = list(source_profile.extracted_skills or [])
+            resume.extracted_education = list(source_profile.extracted_education or [])
+            resume.extracted_experience_years = source_profile.extracted_experience_years
+            resume.redacted_text = source_profile.redacted_text
+            resume.redacted_data = dict(source_profile.redacted_data or {})
+            resume.save(update_fields=[
+                'extracted_text', 'extracted_skills', 'extracted_education',
+                'extracted_experience_years', 'redacted_text', 'redacted_data',
+            ])
+
+    # 1. Fast Local Extraction + Caching Optimization (requires schema_version == "2.2")
+    if has_valid_extraction_cache(resume):
         logger.info("Resume extraction cache used. application_id=%s", application.pk)
-        gemini_data = resume.redacted_data
         skills = resume.extracted_skills or []
         education = resume.extracted_education or []
         licenses = resume.redacted_data.get("certifications", [])
         projects = resume.redacted_data.get("projects", [])
         exp_years = float(resume.extracted_experience_years or 0.0)
         redacted_text = redact_raw_resume_text(resume.redacted_text, applicant_info)
-        redacted_profile = redact_candidate_fields(resume.redacted_data, applicant_info)
+        redacted_profile = redact_candidate_fields(dict(resume.redacted_data), applicant_info)
+        redacted_profile["candidate_code"] = application.candidate_code
     else:
-        pre_redacted_for_ai = redact_raw_resume_text(extracted_text, applicant_info)
-        gemini_data = analyze_resume_with_gemini(pre_redacted_for_ai)
+        cached_bytes = get_cached_resume_payload(resume.pk, consume=True, kind='application')
+        parsed = extract_and_redact_resume_record(
+            resume,
+            candidate_code=application.candidate_code,
+            applicant_info=applicant_info,
+            cached_bytes=cached_bytes,
+        )
+        skills = parsed["skills"]
+        licenses = parsed["licenses"]
+        education = parsed["education"]
+        projects = parsed["projects"]
+        exp_years = parsed["exp_years"]
+        redacted_text = parsed["redacted_text"]
+        redacted_profile = parsed["redacted_profile"]
 
-        det_skills = extract_skills_from_text(extracted_text)
-        det_licenses = extract_licenses_from_text(pre_redacted_for_ai)
-        det_education = extract_education_from_text(pre_redacted_for_ai)
-        det_exp_years = extract_experience_years(pre_redacted_for_ai)
-        det_units = parse_resume_evidence_units(pre_redacted_for_ai, extracted_skills=det_skills, licenses=det_licenses)
-        det_projects = (det_units.get("project", []) + det_units.get("awards", []))[:8]
-
-        if gemini_data:
-            ai_skills = gemini_data.get("skills", []) or []
-            skills = list(dict.fromkeys(ai_skills + det_skills))
-            ai_licenses = gemini_data.get("licenses_and_certifications", []) or []
-            licenses = list(dict.fromkeys(ai_licenses + det_licenses))
-            ai_edu = gemini_data.get("education", []) or []
-            education = list(dict.fromkeys(ai_edu + det_education))
-            ai_proj = gemini_data.get("projects", []) or []
-            projects = list(dict.fromkeys(ai_proj + det_projects))[:8]
-            ai_exp_years = float(gemini_data.get("total_experience_years", 0.0) or 0.0)
-            exp_years = max(ai_exp_years, det_exp_years)
-            if gemini_data.get("is_fresh_graduate", False) and exp_years == 0:
-                exp_years = 0.0
-            gemini_data["skills"] = skills
-            gemini_data["licenses_and_certifications"] = licenses
-            gemini_data["education"] = education
-            gemini_data["projects"] = projects
-            gemini_data["total_experience_years"] = exp_years
+        if parsed["extraction_mode"] == "ai":
             logger.info("AI-assisted resume extraction completed. application_id=%s", application.pk)
         else:
             logger.info("Deterministic resume extraction used. application_id=%s", application.pk)
-            skills = det_skills
-            licenses = det_licenses
-            education = det_education
-            exp_years = det_exp_years
-            projects = det_projects
 
-        # 2. Input-Stage Bias Reduction (Redaction)
-        redacted_text, redacted_profile = build_redacted_candidate_profile(
-            extracted_text=extracted_text,
-            parsed_ai_data=gemini_data,
-            candidate_code=application.candidate_code,
-            applicant_info=applicant_info
-        )
-        if projects and not redacted_profile.get("projects"):
-            redacted_profile["projects"] = projects
-        if exp_years > float(redacted_profile.get("total_experience_years", 0.0) or 0.0):
-            redacted_profile["total_experience_years"] = exp_years
-        redacted_profile = redact_candidate_fields(redacted_profile, applicant_info)
-
-        clean_edu_list = [e for e in education if "[ACADEMIC INSTITUTION]" not in str(e)]
-        if not clean_edu_list and redacted_profile.get("education"):
-            clean_edu_list = [
-                e.get("credential_summary", f"{e.get('level', '')} in {e.get('field', '')}")
-                for e in redacted_profile["education"] if isinstance(e, dict)
-            ]
-
+        resume.extracted_text = parsed["extracted_text"]
         resume.extracted_skills = skills
-        resume.extracted_education = clean_edu_list + ([f"License: {l}" for l in licenses] if licenses else [])
+        resume.extracted_education = parsed["extracted_education"]
         resume.extracted_experience_years = exp_years
         resume.redacted_text = redacted_text
         resume.redacted_data = redacted_profile
@@ -1576,6 +1727,25 @@ def process_resume_and_calculate_match(application):
             'extracted_text', 'extracted_skills', 'extracted_education',
             'extracted_experience_years', 'redacted_text', 'redacted_data', 'processing_status',
         ])
+
+        # Backfill linked profile resume if it was still PENDING/PROCESSING when the applicant applied.
+        if source_profile is not None and not has_valid_extraction_cache(source_profile):
+            profile_redacted = dict(redacted_profile)
+            profile_redacted["candidate_code"] = f"PROFILE-{source_profile.pk}"
+            source_profile.extracted_text = parsed["extracted_text"]
+            source_profile.extracted_skills = list(skills)
+            source_profile.extracted_education = list(parsed["extracted_education"])
+            source_profile.extracted_experience_years = exp_years
+            source_profile.redacted_text = redacted_text
+            source_profile.redacted_data = profile_redacted
+            source_profile.scan_passed = source_profile.scan_passed or resume.scan_passed
+            source_profile.processing_status = ProcessingStatus.COMPLETED
+            source_profile.processed_at = timezone.now()
+            source_profile.save(update_fields=[
+                'extracted_text', 'extracted_skills', 'extracted_education',
+                'extracted_experience_years', 'redacted_text', 'redacted_data',
+                'scan_passed', 'processing_status', 'processed_at',
+            ])
 
     # 3. Prepare Rubric Data
     job = application.job

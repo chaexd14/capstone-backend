@@ -98,6 +98,12 @@ class UserRole(models.Model):
         default='',
         help_text="Registered email address"
     )
+    phone = models.CharField(
+        max_length=50,
+        blank=True,
+        default='',
+        help_text="Default applicant contact phone number"
+    )
     role = models.CharField(
         max_length=20,
         choices=RoleChoices.choices,

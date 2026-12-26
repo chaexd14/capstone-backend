@@ -7,7 +7,7 @@ from config.health import liveness, readiness
 
 from apps.jobs.views import JobViewSet, ArchivedJobViewSet
 from apps.applications.views import ApplicationViewSet, CommunicationTemplateViewSet
-from apps.resumes.views import ResumeViewSet
+from apps.resumes.views import ApplicantResumeViewSet, ResumeViewSet
 from apps.notifications.views import NotificationViewSet
 from apps.accounts.views import LoginView, MeView, LogoutView
 from apps.accounts.staff_invitations import AcceptStaffInvitationView
@@ -28,6 +28,7 @@ router.register(r'archived-jobs', ArchivedJobViewSet, basename='archived-job')
 router.register(r'applications', ApplicationViewSet, basename='application')
 router.register(r'communication-templates', CommunicationTemplateViewSet, basename='communication-template')
 router.register(r'resumes', ResumeViewSet, basename='resume')
+router.register(r'profile/resumes', ApplicantResumeViewSet, basename='profile-resume')
 router.register(r'notifications', NotificationViewSet, basename='notification')
 router.register(r'platform/companies', CompanyManagementViewSet, basename='platform-company')
 router.register(r'platform/staff', StaffManagementViewSet, basename='platform-staff')

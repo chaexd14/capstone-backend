@@ -326,7 +326,7 @@ class JobViewSet(viewsets.ModelViewSet):
         data['user_id'] = valid_user_uuid
         data['email'] = account_email
 
-        serializer = ApplicationCreateSerializer(data=data)
+        serializer = ApplicationCreateSerializer(data=data, context={'request': request})
         if serializer.is_valid():
             application = None
             try:
@@ -339,10 +339,9 @@ class JobViewSet(viewsets.ModelViewSet):
                     enqueue_resume_processing(application.pk)
                     create_new_application_notification(application)
             except Exception as exc:
-                if application is not None and application.resume.file:
-                    ResumeWork.objects.get_or_create(
-                        kind=ResumeWork.Kind.DELETE, target=application.resume.file.name,
-                    )
+                if application is not None and hasattr(application, 'resume') and application.resume.file:
+                    from apps.resumes.signals import queue_resume_file_deletion_if_unreferenced
+                    queue_resume_file_deletion_if_unreferenced(application.resume.file.name)
                 if isinstance(exc, IntegrityError) and Application.objects.filter(job=job, user_id=valid_user_uuid).exists():
                     return Response(
                         {'detail': 'You have already applied for this position.'},

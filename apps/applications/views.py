@@ -75,7 +75,12 @@ from apps.applications.report_service import (
     render_applications_pdf,
 )
 from apps.applications.evaluation_report import render_evaluation_pdf
-from apps.applications.job_recommendations import DiscoveryProfile, recommend_jobs
+from apps.applications.job_recommendations import (
+    DiscoveryProfile,
+    recommend_jobs,
+    recommend_jobs_for_profiles,
+)
+from apps.resumes.models import ApplicantResume, ProcessingStatus
 from config.permissions import (
     IsCompanyRecruiter, IsApplicationOwnerOrRecruiter, IsApplicant,
     is_recruiter, scope_recruiter_records, recruiter_company_id,
@@ -124,6 +129,8 @@ class ApplicationViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action == 'suggested_jobs':
             return [IsAuthenticated(), IsApplicant(), IsApplicationOwnerOrRecruiter()]
+        if self.action == 'recommended_jobs':
+            return [IsAuthenticated(), IsApplicant()]
         if self.action in (
             'update_status', 'reprocess', 'match_details', 'notes', 'delete_note',
             'activity', 'tasks', 'update_task', 'bulk_update', 'communications',
@@ -215,7 +222,7 @@ class ApplicationViewSet(viewsets.ModelViewSet):
         if not user or not user.is_authenticated:
             return queryset.none()
 
-        if self.action == 'suggested_jobs':
+        if self.action in ('suggested_jobs', 'recommended_jobs'):
             queryset = queryset.defer('resume__extracted_text', 'match_result__ai_insights', 'match_result__explanation')
 
         if is_recruiter(user):
@@ -426,22 +433,21 @@ class ApplicationViewSet(viewsets.ModelViewSet):
             return Response(serializer.data)
         return Response({"detail": "Match result not yet calculated"}, status=status.HTTP_404_NOT_FOUND)
 
-    @action(detail=True, methods=['get'], url_path='suggested-jobs')
-    def suggested_jobs(self, request, pk=None):
-        application = self.get_object()
-        if application.status != ApplicationStatus.REJECTED:
-            return Response({'detail': 'Job recommendations are available after a not-selected decision.'}, status=status.HTTP_409_CONFLICT)
-
-        profile = DiscoveryProfile.from_application(application)
+    def _build_recommendations_response(self, request, *, user_id, profile=None, named_profiles=None, extra=None):
         suggestions = []
-        if profile is not None:
-            applied_job_ids = Application.objects.filter(user_id=application.user_id).values('job_id')
+        has_profile = bool(named_profiles) or profile is not None
+        if has_profile:
+            applied_job_ids = Application.objects.filter(user_id=user_id).values('job_id') if user_id else []
             vacancies = Job.objects.filter(status=JobStatus.PUBLISHED).exclude(pk__in=applied_job_ids).select_related('company').only(
                 'id', 'company__name', 'title', 'department', 'location', 'employment_type',
+                'description', 'job_overview',
                 'required_skills', 'preferred_skills', 'minimum_experience', 'education_requirement',
                 'salary_min', 'salary_max',
             )
-            suggestions = recommend_jobs(profile, vacancies.iterator(chunk_size=200))
+            if named_profiles:
+                suggestions = recommend_jobs_for_profiles(named_profiles, vacancies.iterator(chunk_size=200))
+            else:
+                suggestions = recommend_jobs(profile, vacancies.iterator(chunk_size=200))
 
         page = self.paginate_queryset(suggestions)
         data = [
@@ -453,12 +459,107 @@ class ApplicationViewSet(viewsets.ModelViewSet):
                     'salary_min': item.job.salary_min, 'salary_max': item.job.salary_max,
                 },
                 'fit_rating': item.rating, 'reasons': item.reasons, 'considerations': item.considerations,
+                **(
+                    {
+                        'matched_resume_id': item.matched_resume_id,
+                        'matched_resume_label': item.matched_resume_label,
+                    }
+                    if item.matched_resume_id is not None
+                    else {}
+                ),
             }
             for item in page
         ]
-        response = self.paginator.get_paginated_response(data, extra={'profile_available': profile is not None})
+        response_extra = {'profile_available': has_profile}
+        if extra:
+            response_extra.update(extra)
+        response = self.paginator.get_paginated_response(data, extra=response_extra)
         response['Cache-Control'] = 'private, no-store'
         return response
+
+    @action(detail=True, methods=['get'], url_path='suggested-jobs')
+    def suggested_jobs(self, request, pk=None):
+        application = self.get_object()
+        if application.status != ApplicationStatus.REJECTED:
+            return Response({'detail': 'Job recommendations are available after a not-selected decision.'}, status=status.HTTP_409_CONFLICT)
+
+        profile = DiscoveryProfile.from_application(application)
+        return self._build_recommendations_response(request, user_id=application.user_id, profile=profile)
+
+    def _resolve_applicant_uuid(self, user):
+        user_uuid = getattr(user, 'supabase_id', None)
+        if not user_uuid and hasattr(user, 'role_profile') and user.role_profile and user.role_profile.supabase_user_id:
+            user_uuid = str(user.role_profile.supabase_user_id)
+        if not user_uuid:
+            user_uuid = str(getattr(user, 'username', ''))
+        try:
+            return uuid.UUID(str(user_uuid))
+        except (ValueError, TypeError, AttributeError):
+            return None
+
+    @action(detail=False, methods=['get'], url_path='recommended-jobs')
+    def recommended_jobs(self, request):
+        user_uuid = self._resolve_applicant_uuid(request.user)
+        saved_resumes = (
+            list(ApplicantResume.objects.filter(user_id=user_uuid).order_by('-is_default', '-uploaded_at', '-id'))
+            if user_uuid is not None
+            else []
+        )
+        has_pending_profile_resumes = any(
+            resume.processing_status in (ProcessingStatus.PENDING, ProcessingStatus.PROCESSING)
+            for resume in saved_resumes
+        )
+        role_profile = getattr(request.user, 'role_profile', None)
+        applicant_info = {
+            'first_name': (request.user.first_name or '').strip(),
+            'last_name': (request.user.last_name or '').strip(),
+            'applicant_name': f"{(request.user.first_name or '').strip()} {(request.user.last_name or '').strip()}".strip(),
+            'email': (getattr(request.user, 'supabase_email', request.user.email) or '').strip(),
+            'phone': (getattr(role_profile, 'phone', '') or '').strip() if role_profile else '',
+        }
+
+        primary_profile = None
+        primary_resume = None
+        for saved in saved_resumes:
+            discovery = DiscoveryProfile.from_profile_resume(saved, applicant_info=applicant_info)
+            if discovery is not None:
+                primary_profile = discovery
+                primary_resume = saved
+                break
+
+        if primary_profile is not None and primary_resume is not None:
+            extra = {
+                'source_type': 'profile_resume',
+                'source_resume': {
+                    'id': primary_resume.pk,
+                    'original_filename': primary_resume.original_filename,
+                    'label': primary_resume.display_label,
+                },
+                'source_job_title': None,
+                'has_pending_profile_resumes': has_pending_profile_resumes,
+            }
+            return self._build_recommendations_response(
+                request,
+                user_id=user_uuid,
+                profile=primary_profile,
+                extra=extra,
+            )
+
+        applicant_apps = list(self.get_queryset()[:20])
+        source_app, profile = DiscoveryProfile.from_applicant_applications(applicant_apps)
+        effective_user_id = source_app.user_id if source_app is not None else user_uuid
+        extra = {
+            'source_type': 'application' if profile is not None else None,
+            'source_resume': None,
+            'source_job_title': source_app.job.title if source_app is not None and source_app.job else None,
+            'has_pending_profile_resumes': has_pending_profile_resumes,
+        }
+        return self._build_recommendations_response(
+            request,
+            user_id=effective_user_id,
+            profile=profile,
+            extra=extra,
+        )
 
     @action(detail=True, methods=['get'], url_path='workspace', permission_classes=[IsCompanyRecruiter])
     def workspace(self, request, pk=None):

@@ -7,6 +7,7 @@ from django.db import connection, transaction
 runtime = import_module('apps.accounts.migrations.0008_restricted_database_runtime')
 throttle = import_module('apps.accounts.migrations.0009_throttle_window')
 enhancements = import_module('apps.applications.migrations.0011_recruiter_enhancements')
+profile_resumes = import_module('apps.resumes.migrations.0011_applicant_resume_library')
 
 
 class Command(BaseCommand):
@@ -37,6 +38,7 @@ class Command(BaseCommand):
                 runtime.TABLE_ACCESS
                 | {throttle.TABLE: throttle.ACCESS}
                 | {table: 'SELECT, INSERT, UPDATE, DELETE' for table in enhancements.ENHANCEMENT_TABLES}
+                | {profile_resumes.APPLICANT_RESUME_TABLE: 'SELECT, INSERT, UPDATE, DELETE'}
             )
             for table, access in expected_tables.items():
                 cursor.execute('''

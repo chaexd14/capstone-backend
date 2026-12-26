@@ -8,6 +8,7 @@ PROTECTED = (
     'accounts_staffinvitation',
     import_module('apps.accounts.migrations.0009_throttle_window').TABLE,
     *import_module('apps.applications.migrations.0011_recruiter_enhancements').ENHANCEMENT_TABLES,
+    import_module('apps.resumes.migrations.0011_applicant_resume_library').APPLICANT_RESUME_TABLE,
 )
 
 REALTIME_READ_POLICIES = {

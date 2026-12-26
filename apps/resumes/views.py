@@ -1,23 +1,37 @@
 import base64
+import hashlib
 import logging
 import os
 import ipaddress
+import uuid
 from django.conf import settings
+from django.contrib.auth.models import User
 from django.core.cache import cache
+from django.db import IntegrityError, transaction
 from django.http import FileResponse
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from apps.accounts.models import record_security_event
-from apps.resumes.models import Resume
+from apps.resumes.models import (
+    ApplicantResume,
+    MAX_SAVED_RESUMES_PER_APPLICANT,
+    ProcessingStatus,
+    Resume,
+)
 from apps.resumes.serializers import (
+    ApplicantProfileResumeCreateSerializer,
+    ApplicantProfileResumeSerializer,
+    ApplicantProfileResumeUpdateSerializer,
     ResumeSerializer,
     ApplicantResumeSerializer,
     RecruiterResumeSerializer,
 )
+from apps.resumes.tasks import cache_resume_payload, enqueue_profile_resume_processing
+from apps.resumes.upload_limits import ResumePayloadTooLarge, ResumeUploadLimit
 from config.permissions import (
-    IsResumeOwnerOrRecruiter, is_recruiter, scope_recruiter_records,
+    IsApplicant, IsResumeOwnerOrRecruiter, is_recruiter, scope_recruiter_records,
 )
 
 logger = logging.getLogger(__name__)
@@ -316,3 +330,305 @@ class ResumeViewSet(viewsets.ReadOnlyModelViewSet):
             logger.error("Audit logger failure on resume preview: %s", type(log_err).__name__)
 
         return Response(response_payload)
+
+
+def _resolve_applicant_uuid(user):
+    user_uuid = getattr(user, 'supabase_id', None)
+    if not user_uuid and hasattr(user, 'role_profile') and user.role_profile and user.role_profile.supabase_user_id:
+        user_uuid = str(user.role_profile.supabase_user_id)
+    if not user_uuid:
+        user_uuid = str(getattr(user, 'username', ''))
+    try:
+        return uuid.UUID(str(user_uuid))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+class ApplicantResumeViewSet(viewsets.ModelViewSet):
+    """
+    Applicant-owned Profile Resume Library (up to MAX_SAVED_RESUMES_PER_APPLICANT=2).
+    Handles eager scanning/parsing on upload, SHA-256 duplicate detection, default selection,
+    renaming, downloading, previewing, retry, and safe deletion without breaking submitted applications.
+    """
+    serializer_class = ApplicantProfileResumeSerializer
+    permission_classes = [IsAuthenticated, IsApplicant]
+    http_method_names = ['get', 'post', 'patch', 'delete', 'head', 'options']
+    pagination_class = None
+
+    def get_queryset(self):
+        user_uuid = _resolve_applicant_uuid(self.request.user)
+        if user_uuid is None:
+            return ApplicantResume.objects.none()
+        return ApplicantResume.objects.filter(user_id=user_uuid).order_by('-is_default', '-uploaded_at', '-id')
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        response['Cache-Control'] = 'private, no-store'
+        return response
+
+    def list(self, request, *args, **kwargs):
+        queryset = list(self.get_queryset())
+        serializer = self.get_serializer(queryset, many=True)
+        count = len(queryset)
+        return Response({
+            'results': serializer.data,
+            'count': count,
+            'max_resumes': MAX_SAVED_RESUMES_PER_APPLICANT,
+            'remaining_slots': max(0, MAX_SAVED_RESUMES_PER_APPLICANT - count),
+        })
+
+    def create(self, request, *args, **kwargs):
+        user_uuid = _resolve_applicant_uuid(request.user)
+        if user_uuid is None:
+            return Response(
+                {'detail': 'Authenticated user is missing a valid identity.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        try:
+            content_length = int(request.META.get('CONTENT_LENGTH') or 0)
+        except ValueError:
+            return Response({'detail': 'Invalid upload request length.'}, status=status.HTTP_400_BAD_REQUEST)
+        if content_length > settings.MAX_RESUME_UPLOAD_SIZE + 256 * 1024:
+            raise ResumePayloadTooLarge()
+
+        upload_limit = ResumeUploadLimit(request)
+        request.upload_handlers.insert(0, upload_limit)
+        data = request.data
+        if upload_limit.exceeded:
+            raise ResumePayloadTooLarge()
+
+        serializer = ApplicantProfileResumeCreateSerializer(data=data)
+        serializer.is_valid(raise_exception=True)
+
+        resume_file = serializer.validated_data['resume']
+        label = serializer.validated_data.get('label', '')
+        requested_default = bool(serializer.validated_data.get('is_default', False))
+        replace_existing = bool(serializer.validated_data.get('replace', False))
+
+        resume_file.seek(0)
+        raw_bytes = resume_file.read()
+        resume_file.seek(0)
+        file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+        uploaded_file_name = None
+        storage_backend = None
+        was_replaced = False
+        try:
+            with transaction.atomic():
+                # Serialize concurrent uploads for the same applicant to enforce the saved resume cap cleanly.
+                User.objects.select_for_update().filter(pk=request.user.pk).first()
+
+                existing_duplicate = ApplicantResume.objects.filter(
+                    user_id=user_uuid,
+                    file_sha256=file_sha256,
+                ).first()
+                if existing_duplicate is not None:
+                    return Response(
+                        {
+                            'code': 'DUPLICATE_RESUME',
+                            'detail': 'This exact resume is already saved in your profile.',
+                            'existing_resume_id': existing_duplicate.pk,
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                existing_qs = ApplicantResume.objects.filter(user_id=user_uuid)
+                existing_count = existing_qs.count()
+                if existing_count >= MAX_SAVED_RESUMES_PER_APPLICANT:
+                    if not replace_existing:
+                        return Response(
+                            {
+                                'code': 'RESUME_LIMIT_REACHED',
+                                'detail': (
+                                    'You already have a saved resume in your profile. '
+                                    'Replace or remove it to upload a new version.'
+                                ),
+                            },
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    # Atomic one-step swap: post_delete preserves old R2 file if still used by any application.
+                    for old_resume in existing_qs:
+                        old_resume.delete()
+                    existing_count = 0
+                    was_replaced = True
+
+                make_default = existing_count == 0 or requested_default
+                if make_default and existing_count > 0:
+                    ApplicantResume.objects.filter(user_id=user_uuid, is_default=True).update(is_default=False)
+
+                profile_resume = ApplicantResume(
+                    user_id=user_uuid,
+                    label=label,
+                    is_default=make_default,
+                    original_filename=resume_file.name,
+                    file_type=getattr(resume_file, 'content_type', 'application/octet-stream') or 'application/octet-stream',
+                    file_size=len(raw_bytes),
+                    file_sha256=file_sha256,
+                    processing_status=ProcessingStatus.PENDING,
+                )
+                profile_resume.file.save(resume_file.name, resume_file, save=False)
+                uploaded_file_name = profile_resume.file.name
+                storage_backend = profile_resume.file.storage
+                profile_resume.save()
+
+                cache_resume_payload(profile_resume.pk, raw_bytes, kind='profile')
+                enqueue_profile_resume_processing(profile_resume.pk)
+                record_security_event(
+                    request.user,
+                    'profile_resume.replace' if was_replaced else 'profile_resume.upload',
+                    profile_resume.pk,
+                    file_size=profile_resume.file_size,
+                    is_default=profile_resume.is_default,
+                )
+        except IntegrityError:
+            if uploaded_file_name and storage_backend:
+                try:
+                    storage_backend.delete(uploaded_file_name)
+                except Exception:
+                    pass
+            existing_duplicate = ApplicantResume.objects.filter(
+                user_id=user_uuid,
+                file_sha256=file_sha256,
+            ).first()
+            if existing_duplicate is not None:
+                return Response(
+                    {
+                        'code': 'DUPLICATE_RESUME',
+                        'detail': f'You already saved this exact resume as "{existing_duplicate.display_label}".',
+                        'existing_resume_id': existing_duplicate.pk,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            raise
+        except Exception:
+            if uploaded_file_name and storage_backend:
+                try:
+                    storage_backend.delete(uploaded_file_name)
+                except Exception as cleanup_err:
+                    logger.error(
+                        "Failed to clean up orphaned profile resume object %s: %s",
+                        uploaded_file_name,
+                        type(cleanup_err).__name__,
+                    )
+            raise
+
+        return Response(
+            ApplicantProfileResumeSerializer(profile_resume).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    def partial_update(self, request, *args, **kwargs):
+        instance = self.get_object()
+        serializer = ApplicantProfileResumeUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        user_uuid = instance.user_id
+        update_fields = []
+        with transaction.atomic():
+            User.objects.select_for_update().filter(pk=request.user.pk).first()
+            locked = ApplicantResume.objects.select_for_update().get(pk=instance.pk, user_id=user_uuid)
+
+            if 'label' in serializer.validated_data:
+                locked.label = serializer.validated_data['label']
+                update_fields.append('label')
+
+            if serializer.validated_data.get('is_default') is True and not locked.is_default:
+                ApplicantResume.objects.filter(user_id=user_uuid, is_default=True).exclude(pk=locked.pk).update(
+                    is_default=False
+                )
+                locked.is_default = True
+                update_fields.append('is_default')
+
+            if update_fields:
+                update_fields.append('updated_at')
+                locked.save(update_fields=update_fields)
+                record_security_event(
+                    request.user,
+                    'profile_resume.update',
+                    locked.pk,
+                    fields=[f for f in update_fields if f != 'updated_at'],
+                )
+
+        return Response(ApplicantProfileResumeSerializer(locked).data)
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        user_uuid = instance.user_id
+        with transaction.atomic():
+            User.objects.select_for_update().filter(pk=request.user.pk).first()
+            locked = ApplicantResume.objects.select_for_update().filter(pk=instance.pk, user_id=user_uuid).first()
+            if locked is None:
+                return Response(status=status.HTTP_404_NOT_FOUND)
+            was_default = locked.is_default
+            resume_id = locked.pk
+            locked.delete()
+            if was_default:
+                replacement = (
+                    ApplicantResume.objects.filter(user_id=user_uuid)
+                    .order_by('-uploaded_at', '-id')
+                    .first()
+                )
+                if replacement is not None:
+                    replacement.is_default = True
+                    replacement.save(update_fields=['is_default', 'updated_at'])
+            record_security_event(request.user, 'profile_resume.delete', resume_id)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(detail=True, methods=['post'])
+    def retry(self, request, pk=None):
+        profile_resume = self.get_object()
+        if profile_resume.processing_status != ProcessingStatus.FAILED:
+            return Response(
+                {'detail': 'Only failed resumes can be retried.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        profile_resume.processing_status = ProcessingStatus.PENDING
+        profile_resume.save(update_fields=['processing_status', 'updated_at'])
+        enqueue_profile_resume_processing(profile_resume.pk, retry_failed=True)
+        record_security_event(request.user, 'profile_resume.retry', profile_resume.pk)
+        return Response(
+            ApplicantProfileResumeSerializer(profile_resume).data,
+            status=status.HTTP_202_ACCEPTED,
+        )
+
+    @action(detail=True, methods=['get'])
+    def download(self, request, pk=None):
+        profile_resume = self.get_object()
+        if not profile_resume.file:
+            return Response({'error': 'Resume file is unavailable.'}, status=status.HTTP_404_NOT_FOUND)
+        if settings.REQUIRE_RESUME_SCAN and not profile_resume.scan_passed:
+            return Response(
+                {'error': 'This resume has not passed upload security checks.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        try:
+            file_obj = profile_resume.file.open('rb')
+            try:
+                response = FileResponse(
+                    file_obj,
+                    as_attachment=True,
+                    filename=profile_resume.original_filename,
+                    content_type='application/octet-stream',
+                )
+            except Exception:
+                file_obj.close()
+                raise
+        except FileNotFoundError:
+            return Response({'error': 'Resume file is unavailable.'}, status=status.HTTP_404_NOT_FOUND)
+        except Exception as exc:
+            logger.error("Unable to open profile_resume_id=%s: error_type=%s", profile_resume.pk, type(exc).__name__)
+            return Response(
+                {'error': 'An internal storage error occurred while preparing your file download.'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        try:
+            record_security_event(request.user, 'profile_resume.download', profile_resume.pk)
+        except Exception:
+            response.close()
+            raise
+
+        response['Referrer-Policy'] = 'no-referrer'
+        response['X-Content-Type-Options'] = 'nosniff'
+        return response

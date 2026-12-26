@@ -98,3 +98,30 @@ class AccountProfileTests(APITestCase):
             format='json',
         )
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    @patch('apps.accounts.views.update_identity_name')
+    def test_user_can_save_and_clear_default_phone_without_provider_call(self, update_identity):
+        response = self.client.patch(
+            '/api/auth/me/',
+            {'first_name': 'Alex', 'last_name': 'Santos', 'phone': '+63 917 123 4567'},
+            format='json',
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['user']['phone'], '+63 917 123 4567')
+        update_identity.assert_not_called()
+
+        invalid = self.client.patch(
+            '/api/auth/me/',
+            {'first_name': 'Alex', 'last_name': 'Santos', 'phone': '123'},
+            format='json',
+        )
+        self.assertEqual(invalid.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('phone', invalid.data)
+
+        cleared = self.client.patch(
+            '/api/auth/me/',
+            {'first_name': 'Alex', 'last_name': 'Santos', 'phone': ''},
+            format='json',
+        )
+        self.assertEqual(cleared.status_code, status.HTTP_200_OK)
+        self.assertEqual(cleared.data['user']['phone'], '')

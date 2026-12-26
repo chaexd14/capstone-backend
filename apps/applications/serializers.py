@@ -1,8 +1,11 @@
+import hashlib
 import re
 import logging
 from django.conf import settings
+from django.contrib.auth.models import User
 from django.db import transaction
 from django.core.exceptions import ValidationError
+from apps.accounts.models import RoleChoices, UserRole
 from apps.resumes.upload_validation import validate_resume_format
 from rest_framework import serializers
 
@@ -18,7 +21,13 @@ from apps.applications.models import (
     CommunicationTemplate,
     TemplateStage,
 )
-from apps.resumes.models import Resume, MatchResult
+from apps.resumes.models import (
+    ApplicantResume,
+    MAX_SAVED_RESUMES_PER_APPLICANT,
+    MatchResult,
+    ProcessingStatus,
+    Resume,
+)
 from apps.resumes.serializers import (
     ResumeSerializer,
     ApplicantResumeSerializer,
@@ -364,7 +373,13 @@ class CommunicationTemplateSerializer(serializers.ModelSerializer):
 
 
 class ApplicationCreateSerializer(serializers.ModelSerializer):
-    resume = serializers.FileField(write_only=True, required=True)
+    resume = serializers.FileField(write_only=True, required=False, allow_null=True)
+    saved_resume_id = serializers.IntegerField(write_only=True, required=False, allow_null=True)
+    save_to_profile = serializers.BooleanField(write_only=True, required=False, default=True)
+    replace_profile_resume = serializers.BooleanField(write_only=True, required=False, default=False)
+    resume_label = serializers.CharField(
+        write_only=True, required=False, allow_blank=True, max_length=120, default=''
+    )
     phone = serializers.CharField(max_length=50, required=True, allow_blank=False)
     user_id = serializers.UUIDField(required=False, allow_null=True)
     tracking_token = serializers.UUIDField(read_only=True)
@@ -381,6 +396,10 @@ class ApplicationCreateSerializer(serializers.ModelSerializer):
             'email',
             'phone',
             'resume',
+            'saved_resume_id',
+            'save_to_profile',
+            'replace_profile_resume',
+            'resume_label',
             'status',
             'applied_at',
         ]
@@ -428,19 +447,12 @@ class ApplicationCreateSerializer(serializers.ModelSerializer):
             )
         return cleaned
 
-    def validate(self, attrs):
-        job = attrs.get('job')
-        user_id = attrs.get('user_id')
-
-        if job and user_id:
-            if Application.objects.filter(job=job, user_id=user_id).exists():
-                raise serializers.ValidationError({
-                    "detail": "You have already applied for this position with your account. Applicants can only submit one application per job."
-                })
-
-        return attrs
+    def validate_resume_label(self, value):
+        return (value or '').strip()
 
     def validate_resume(self, file_obj):
+        if file_obj is None:
+            return None
         if file_obj.size == 0:
             raise serializers.ValidationError(
                 "The uploaded resume file is empty (0 bytes). Please upload a valid document."
@@ -462,12 +474,115 @@ class ApplicationCreateSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(exc.messages) from exc
         return file_obj
 
+    def validate(self, attrs):
+        job = attrs.get('job')
+        user_id = attrs.get('user_id')
+        resume_file = attrs.get('resume')
+        saved_resume_id = attrs.get('saved_resume_id')
+
+        if job and user_id:
+            if Application.objects.filter(job=job, user_id=user_id).exists():
+                raise serializers.ValidationError({
+                    "detail": "You have already applied for this position with your account. Applicants can only submit one application per job."
+                })
+
+        if not resume_file and not saved_resume_id:
+            raise serializers.ValidationError({
+                "resume": "Please select a saved resume or upload a resume file."
+            })
+
+        if resume_file and saved_resume_id:
+            raise serializers.ValidationError({
+                "resume": "Choose either a saved profile resume or upload a new file, not both."
+            })
+
+        if saved_resume_id:
+            if not user_id:
+                raise serializers.ValidationError({
+                    "saved_resume_id": "You must be signed in to apply with a saved resume."
+                })
+            saved = ApplicantResume.objects.filter(pk=saved_resume_id, user_id=user_id).first()
+            if saved is None or not saved.file:
+                raise serializers.ValidationError({
+                    "saved_resume_id": "The selected saved resume could not be found."
+                })
+            if saved.processing_status == ProcessingStatus.FAILED:
+                raise serializers.ValidationError({
+                    "saved_resume_id": "This saved resume failed processing. Please retry it in My Resumes or upload a new file."
+                })
+            attrs['_saved_profile_resume'] = saved
+
+        return attrs
+
+    def _populate_blank_profile_phone(self, user_id, email, phone):
+        if not user_id or not phone:
+            return
+        request = self.context.get('request')
+        user = getattr(request, 'user', None) if request else None
+        role_profile = UserRole.objects.filter(supabase_user_id=user_id).first()
+        if role_profile is not None:
+            if not (role_profile.phone or '').strip():
+                role_profile.phone = phone
+                role_profile.save(update_fields=['phone', 'updated_at'])
+        elif user is not None and getattr(user, 'is_authenticated', False):
+            UserRole.objects.get_or_create(
+                user=user,
+                defaults={
+                    'supabase_user_id': user_id,
+                    'email': (email or '').strip().lower(),
+                    'role': getattr(user, 'role', RoleChoices.APPLICANT) or RoleChoices.APPLICANT,
+                    'phone': phone,
+                },
+            )
+
+    def _build_snapshot_from_profile_resume(self, application, saved: ApplicantResume) -> Resume:
+        from apps.resumes.services import has_valid_extraction_cache
+
+        resume = Resume(
+            application=application,
+            source_profile_resume=saved,
+            original_filename=saved.original_filename,
+            file_type=saved.file_type,
+            file_size=saved.file_size,
+            file_sha256=saved.file_sha256,
+            scan_passed=saved.scan_passed,
+            processing_status=ProcessingStatus.PENDING,
+        )
+        # Share the exact same R2 object key (zero file duplication; reference-counted cleanup handles deletes).
+        resume.file.name = saved.file.name
+
+        if has_valid_extraction_cache(saved):
+            resume.extracted_text = saved.extracted_text
+            resume.extracted_skills = list(saved.extracted_skills or [])
+            resume.extracted_education = list(saved.extracted_education or [])
+            resume.extracted_experience_years = saved.extracted_experience_years
+            resume.redacted_text = saved.redacted_text
+            resume.redacted_data = dict(saved.redacted_data or {})
+
+        resume.save()
+        return resume
+
     @transaction.atomic
     def create(self, validated_data):
         from apps.resumes.tasks import cache_resume_payload
 
-        resume_file = validated_data.pop('resume')
+        resume_file = validated_data.pop('resume', None)
+        validated_data.pop('saved_resume_id', None)
+        save_to_profile = bool(validated_data.pop('save_to_profile', True))
+        replace_profile_resume = bool(validated_data.pop('replace_profile_resume', False))
+        resume_label = validated_data.pop('resume_label', '') or ''
+        saved_profile_resume = validated_data.pop('_saved_profile_resume', None)
+
         application = Application.objects.create(**validated_data)
+        self._populate_blank_profile_phone(
+            application.user_id,
+            application.email,
+            application.phone,
+        )
+
+        if saved_profile_resume is not None:
+            self._build_snapshot_from_profile_resume(application, saved_profile_resume)
+            return application
 
         uploaded_file_name = None
         storage_backend = None
@@ -480,22 +595,71 @@ class ApplicationCreateSerializer(serializers.ModelSerializer):
             except Exception:
                 raw_bytes = None
 
+            file_sha256 = hashlib.sha256(raw_bytes).hexdigest() if raw_bytes else ''
+
+            # Deduplicate: if this applicant already saved the exact same file, reuse its R2 key & parse cache.
+            if application.user_id and file_sha256:
+                existing_saved = (
+                    ApplicantResume.objects.filter(
+                        user_id=application.user_id,
+                        file_sha256=file_sha256,
+                    )
+                    .exclude(processing_status=ProcessingStatus.FAILED)
+                    .first()
+                )
+                if existing_saved is not None and existing_saved.file:
+                    self._build_snapshot_from_profile_resume(application, existing_saved)
+                    return application
+
             resume = Resume(
                 application=application,
                 original_filename=resume_file.name,
                 file_type=getattr(resume_file, 'content_type', 'application/octet-stream') or 'application/octet-stream',
                 file_size=resume_file.size,
-                processing_status='PENDING'
+                file_sha256=file_sha256,
+                processing_status=ProcessingStatus.PENDING,
             )
             # Write physical file to storage independently before database persistence
             resume.file.save(resume_file.name, resume_file, save=False)
             uploaded_file_name = resume.file.name
             storage_backend = resume.file.storage
 
-            # Persist record to database
+            # Save or replace profile resume if requested.
+            if (save_to_profile or replace_profile_resume) and application.user_id and file_sha256:
+                request = self.context.get('request')
+                req_user = getattr(request, 'user', None) if request else None
+                if req_user is not None and getattr(req_user, 'pk', None):
+                    User.objects.select_for_update().filter(pk=req_user.pk).first()
+                existing_qs = ApplicantResume.objects.filter(user_id=application.user_id)
+                existing_count = existing_qs.count()
+                should_create = False
+                if existing_count < MAX_SAVED_RESUMES_PER_APPLICANT and save_to_profile:
+                    should_create = True
+                elif existing_count >= MAX_SAVED_RESUMES_PER_APPLICANT and replace_profile_resume:
+                    for old_resume in existing_qs:
+                        old_resume.delete()
+                    existing_count = 0
+                    should_create = True
+
+                if should_create:
+                    profile_resume = ApplicantResume(
+                        user_id=application.user_id,
+                        label=resume_label,
+                        is_default=(existing_count == 0),
+                        original_filename=resume.original_filename,
+                        file_type=resume.file_type,
+                        file_size=resume.file_size,
+                        file_sha256=file_sha256,
+                        processing_status=ProcessingStatus.PENDING,
+                    )
+                    profile_resume.file.name = uploaded_file_name
+                    profile_resume.save()
+                    resume.source_profile_resume = profile_resume
+
+            # Persist application resume snapshot to database
             resume.save()
             if raw_bytes:
-                cache_resume_payload(resume.pk, raw_bytes)
+                cache_resume_payload(resume.pk, raw_bytes, kind='application')
         except Exception as exc:
             # Compensation cleanup: If database persistence fails after physical storage write,
             # reliably delete the uploaded object from cloud storage to prevent orphaned files
