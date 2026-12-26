@@ -29,6 +29,11 @@ class IsCompanyRecruiter(permissions.BasePermission):
         return is_recruiter(request.user) and recruiter_company_id(request.user) is not None
 
 
+class IsApplicant(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return bool(request.user and request.user.is_authenticated and getattr(request.user, 'role', '') == 'applicant')
+
+
 class IsApplicationOwnerOrRecruiter(permissions.BasePermission):
     """
     Allows recruiters to inspect or modify applications in their company.

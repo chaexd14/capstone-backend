@@ -348,6 +348,7 @@ REST_FRAMEWORK = {
         'resume_apply': os.getenv('THROTTLE_RESUME_APPLY_RATE', '10/hour'),
         'resume_download': '60/minute',
         'ai_action': '20/hour',
+        'job_recommendations': '30/minute',
         'recruiter_report': '30/hour',
         'staff_creation': '20/hour',
     },

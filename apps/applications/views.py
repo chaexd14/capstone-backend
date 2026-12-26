@@ -74,8 +74,10 @@ from apps.applications.report_service import (
     render_applications_excel,
     render_applications_pdf,
 )
+from apps.applications.evaluation_report import render_evaluation_pdf
+from apps.applications.job_recommendations import DiscoveryProfile, recommend_jobs
 from config.permissions import (
-    IsCompanyRecruiter, IsApplicationOwnerOrRecruiter,
+    IsCompanyRecruiter, IsApplicationOwnerOrRecruiter, IsApplicant,
     is_recruiter, scope_recruiter_records, recruiter_company_id,
 )
 from config.pagination import StandardResultsSetPagination
@@ -120,10 +122,12 @@ class ApplicationViewSet(viewsets.ModelViewSet):
     pagination_class = StandardResultsSetPagination
 
     def get_permissions(self):
+        if self.action == 'suggested_jobs':
+            return [IsAuthenticated(), IsApplicant(), IsApplicationOwnerOrRecruiter()]
         if self.action in (
             'update_status', 'reprocess', 'match_details', 'notes', 'delete_note',
             'activity', 'tasks', 'update_task', 'bulk_update', 'communications',
-            'communication_templates', 'export_report', 'tags', 'global_tasks',
+            'communication_templates', 'export_report', 'export_evaluation_report', 'tags', 'global_tasks',
             'analytics', 'talent_pool', 'interviews', 'interview_detail',
             'interview_ics', 'scorecards', 'scorecard_detail', 'workspace',
         ):
@@ -148,7 +152,7 @@ class ApplicationViewSet(viewsets.ModelViewSet):
             self.request.user,
             'job__company_id',
         )
-        qs = annotate_recruiter_applications(qs)
+        qs = annotate_recruiter_applications(qs).defer('match_result__evaluation_snapshot')
         if not include_heavy_resume:
             qs = defer_heavy_resume_fields(qs)
         return qs
@@ -210,6 +214,9 @@ class ApplicationViewSet(viewsets.ModelViewSet):
 
         if not user or not user.is_authenticated:
             return queryset.none()
+
+        if self.action == 'suggested_jobs':
+            queryset = queryset.defer('resume__extracted_text', 'match_result__ai_insights', 'match_result__explanation')
 
         if is_recruiter(user):
             queryset = self._recruiter_base_queryset(include_heavy_resume=(self.action == 'retrieve'))
@@ -418,6 +425,40 @@ class ApplicationViewSet(viewsets.ModelViewSet):
             serializer = MatchResultSerializer(application.match_result)
             return Response(serializer.data)
         return Response({"detail": "Match result not yet calculated"}, status=status.HTTP_404_NOT_FOUND)
+
+    @action(detail=True, methods=['get'], url_path='suggested-jobs')
+    def suggested_jobs(self, request, pk=None):
+        application = self.get_object()
+        if application.status != ApplicationStatus.REJECTED:
+            return Response({'detail': 'Job recommendations are available after a not-selected decision.'}, status=status.HTTP_409_CONFLICT)
+
+        profile = DiscoveryProfile.from_application(application)
+        suggestions = []
+        if profile is not None:
+            applied_job_ids = Application.objects.filter(user_id=application.user_id).values('job_id')
+            vacancies = Job.objects.filter(status=JobStatus.PUBLISHED).exclude(pk__in=applied_job_ids).select_related('company').only(
+                'id', 'company__name', 'title', 'department', 'location', 'employment_type',
+                'required_skills', 'preferred_skills', 'minimum_experience', 'education_requirement',
+                'salary_min', 'salary_max',
+            )
+            suggestions = recommend_jobs(profile, vacancies.iterator(chunk_size=200))
+
+        page = self.paginate_queryset(suggestions)
+        data = [
+            {
+                'job': {
+                    'id': item.job.pk, 'title': item.job.title, 'department': item.job.department,
+                    'company_name': item.job.company.name if item.job.company else 'TalentMatch',
+                    'location': item.job.location, 'employment_type': item.job.employment_type,
+                    'salary_min': item.job.salary_min, 'salary_max': item.job.salary_max,
+                },
+                'fit_rating': item.rating, 'reasons': item.reasons, 'considerations': item.considerations,
+            }
+            for item in page
+        ]
+        response = self.paginator.get_paginated_response(data, extra={'profile_available': profile is not None})
+        response['Cache-Control'] = 'private, no-store'
+        return response
 
     @action(detail=True, methods=['get'], url_path='workspace', permission_classes=[IsCompanyRecruiter])
     def workspace(self, request, pk=None):
@@ -1149,6 +1190,34 @@ class ApplicationViewSet(viewsets.ModelViewSet):
                 'Content-Disposition': f'attachment; filename="{filename}"',
                 'Cache-Control': 'private, no-store',
             },
+        )
+
+    @action(detail=True, methods=['post'], url_path='evaluation-report', permission_classes=[IsCompanyRecruiter])
+    def export_evaluation_report(self, request, pk=None):
+        # Read the last saved result and its snapshot together. A subsequent
+        # evaluation may still be running, but its incomplete data is not used.
+        queryset = scope_recruiter_records(
+            Application.objects.select_related('job__company', 'resume', 'match_result'),
+            request.user,
+            'job__company_id',
+        )
+        application = get_object_or_404(queryset, pk=pk)
+        self.check_object_permissions(request, application)
+        match = getattr(application, 'match_result', None)
+        if match is None:
+            return Response({'detail': 'A completed AI evaluation is required.'}, status=status.HTTP_409_CONFLICT)
+
+        payload = render_evaluation_pdf(application, match)
+        snapshot = match.evaluation_snapshot if isinstance(match.evaluation_snapshot, dict) else {}
+        record_security_event(
+            request.user, 'application.evaluation_report_export', application.pk,
+            match_result_id=match.pk, evaluation_id=snapshot.get('evaluation_id'),
+            evaluated_at=match.updated_at.isoformat(), identity_disclosed=True,
+        )
+        filename = f'talentmatch-evaluation-{application.candidate_code}-{match.updated_at:%Y-%m-%d}.pdf'
+        return HttpResponse(
+            payload, content_type=PDF_MIME,
+            headers={'Content-Disposition': f'attachment; filename="{filename}"', 'Cache-Control': 'private, no-store'},
         )
 
     @action(detail=False, methods=['get'], url_path='communication-templates', permission_classes=[IsCompanyRecruiter])

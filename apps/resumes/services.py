@@ -12,6 +12,7 @@ from apps.resumes.gemini_service import (
     evaluate_candidate_match_with_gemini,
     generate_grounded_insights_with_gemini,
     evaluate_and_generate_insights_with_gemini,
+    extract_rubric_weights,
     format_insights_as_markdown,
     validate_insights
 )
@@ -27,6 +28,7 @@ from apps.resumes.config import (
     get_rubric_weights,
     get_evidence_weights
 )
+from apps.resumes.evaluation_snapshot import build_evaluation_snapshot, record_calculation
 
 
 logger = logging.getLogger(__name__)
@@ -1628,10 +1630,23 @@ def process_resume_and_calculate_match(application):
             "pharmacist", "pharmacy", "accountant", "cpa", "civil engineer", "mechanical engineer",
             "electrical engineer", "attorney", "lawyer", "teacher", "lpt"
         ])
-        if (skill_score == 0.0 and exp_score == 0.0 and edu_score == 0.0) or \
-           (is_regulated_role and (skill_score == 0.0 or edu_score == 0.0)) or \
-           (len(matched_skills) == 0 and len(required_skills) > 0 and edu_score == 0.0):
+        calculation = gemini_match.get('calculation') or {}
+        additional_gates = []
+        if skill_score == 0.0 and exp_score == 0.0 and edu_score == 0.0:
+            additional_gates.append('Required skills, experience and education scores are all zero')
+        if is_regulated_role and (skill_score == 0.0 or edu_score == 0.0):
+            additional_gates.append('Regulated role requires a nonzero required skills and education score')
+        if len(matched_skills) == 0 and len(required_skills) > 0 and edu_score == 0.0:
+            additional_gates.append('No matched required skills and education score is zero')
+        if additional_gates:
             overall_score = 0.0
+            if isinstance(ai_insights, dict):
+                ai_insights.update(band='Weak', review_priority='Low', fit_level='GATED_MISSING_MUST_HAVE')
+                if isinstance(ai_insights.get('reference_calculation'), dict):
+                    ai_insights['reference_calculation'].update(final_match=0.0, final_band='Weak')
+        if calculation:
+            calculation['gates'] = list(dict.fromkeys(calculation['gates'] + additional_gates))
+            calculation['final_score'] = overall_score
 
         logger.info("Unified AI rubric evaluation completed. application_id=%s", application.pk)
     else:
@@ -1668,23 +1683,7 @@ def process_resume_and_calculate_match(application):
             "pharmacist", "pharmacy", "accountant", "cpa", "civil engineer", "mechanical engineer",
             "electrical engineer", "attorney", "lawyer", "teacher", "lpt"
         ])
-        custom_weights = getattr(job, 'rubric_weights', None) or {}
-        if isinstance(custom_weights, dict) and "required_skills" in custom_weights:
-            def get_w(k, default_pct):
-                val = float(custom_weights.get(k, default_pct))
-                return val / 100.0 if val > 1.0 else val
-
-            w_req = get_w("required_skills", 40)
-            w_exp = get_w("experience", 25)
-            w_edu = get_w("education", 15)
-            w_pref = get_w("preferred_skills", 10)
-            w_proj = get_w("projects", 10)
-        else:
-            w_req = 0.30 if is_regulated_role else 0.40
-            w_exp = 0.25
-            w_edu = 0.25 if is_regulated_role else 0.15
-            w_pref = 0.10
-            w_proj = 0.10
+        w_req, w_exp, w_edu, w_pref, w_proj, preset_name = extract_rubric_weights(job_data, is_regulated_role)
 
         # 5-Component Weighted Total + Holistic Semantic Content Blend (90% rubric + 10% semantic fit)
         five_comp = (
@@ -1702,6 +1701,7 @@ def process_resume_and_calculate_match(application):
 
         # Identify genuinely missing core must-haves (excluding bonus clauses and verify_in_screening logistics)
         missing_must_haves = [m for m in missing_skills if any(m.lower() == r.lower() for r in required_skills)]
+        penalty_mult = 1.0
         if missing_must_haves:
             penalty_mult = max(0.85, 1.0 - (0.05 * len(missing_must_haves)))
             overall_score = round(raw_score * penalty_mult, 1)
@@ -1709,10 +1709,25 @@ def process_resume_and_calculate_match(application):
             overall_score = raw_score
 
         # Hard gating for regulated roles or zero must-haves
-        if raw_score == 0.0 or (len(matched_skills) == 0 and len(required_skills) > 0 and edu_score == 0.0):
+        gates = []
+        if raw_score == 0.0:
+            gates.append('Raw score is zero')
+            overall_score = 0.0
+        elif len(matched_skills) == 0 and len(required_skills) > 0 and edu_score == 0.0:
+            gates.append('No matched required skills and education score is zero')
             overall_score = 0.0
         elif is_regulated_role and (skill_score == 0.0 or edu_score == 0.0):
+            gates.append('Regulated role requires a nonzero required skills and education score')
             overall_score = 0.0
+
+        calculation = record_calculation(
+            scores=(skill_score, exp_score, edu_score, pref_score, proj_score),
+            weights=(w_req, w_exp, w_edu, w_pref, w_proj), preset=preset_name,
+            method='Deterministic fallback', model=None, semantic_score=semantic_score,
+            rubric_total=five_comp, blended_score=raw_composite, raw_score=raw_score,
+            penalty_multiplier=penalty_mult, missing_requirements=missing_must_haves,
+            gates=gates, final_score=overall_score, raw_bounds=[0.0, 99.0],
+        )
 
         if missing_must_haves:
             logger.info(
@@ -2075,6 +2090,19 @@ def process_resume_and_calculate_match(application):
         semantic_score,
     )
 
+    report_profile = redacted_profile.copy()
+    if calculation.get('method') == 'Deterministic fallback':
+        # The fallback also evaluates locally extracted skills and credentials.
+        report_profile.update(redact_candidate_fields({
+            'skills': skills,
+            'education': clean_degrees,
+            'certifications': licenses,
+            'projects': holistic_projects,
+            'total_experience_years': exp_years,
+        }, applicant_info))
+    evaluation_snapshot = build_evaluation_snapshot(
+        job_data, report_profile, redacted_text, ai_insights, calculation, get_config_version(),
+    )
     match_result, _ = MatchResult.objects.update_or_create(
         application=application,
         defaults={
@@ -2088,6 +2116,7 @@ def process_resume_and_calculate_match(application):
             'matched_skills': matched_skills,
             'missing_skills': missing_skills,
             'ai_insights': ai_insights,
+            'evaluation_snapshot': evaluation_snapshot,
             'explanation': explanation,
         }
     )

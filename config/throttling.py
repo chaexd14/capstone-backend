@@ -79,6 +79,7 @@ class SensitiveActionThrottle(TrustedIPThrottle, SharedRateLimit, ScopedRateThro
         ('JobViewSet', 'apply'): 'resume_apply',
         ('ResumeViewSet', 'download'): 'resume_download',
         ('ApplicationViewSet', 'reprocess'): 'ai_action',
+        ('ApplicationViewSet', 'suggested_jobs'): 'job_recommendations',
         ('JobViewSet', 'ai_draft'): 'ai_action',
         ('JobViewSet', 'export_report'): 'recruiter_report',
         ('StaffManagementViewSet', 'create'): 'staff_creation',

@@ -8,6 +8,7 @@ from django.conf import settings
 from google import genai
 from google.genai import types
 from apps.resumes.redaction_service import ensure_zero_pii_payload
+from apps.resumes.evaluation_snapshot import record_calculation
 
 
 logger = logging.getLogger(__name__)
@@ -811,9 +812,10 @@ Return ONLY a valid JSON object matching this schema:
             (proj_score * w_proj)
         )
         if semantic_score > 0.0 and five_comp_score > 0.0:
-            raw_calc_score = round((five_comp_score * 0.90) + (semantic_score * 0.10), 1)
+            blended_score = (five_comp_score * 0.90) + (semantic_score * 0.10)
         else:
-            raw_calc_score = round(five_comp_score, 1)
+            blended_score = five_comp_score
+        raw_calc_score = round(blended_score, 1)
 
         penalty_applied = False
         penalty_multiplier = 1.0
@@ -824,11 +826,15 @@ Return ONLY a valid JSON object matching this schema:
             overall = round(overall * penalty_multiplier, 1)
 
         # ZERO MATCH & REGULATED ROLE HARD GATING:
+        gates = []
         if raw_calc_score == 0.0:
+            gates.append('Raw score is zero')
             overall = 0.0
         elif len(matched) == 0 and len(required_skills) > 0 and not verify_or_met_skills:
+            gates.append('No matched required skills or requirements marked met or awaiting screening')
             overall = 0.0
         elif is_regulated_role and (req_score == 0.0 or edu_score == 0.0):
+            gates.append('Regulated role requires a nonzero required skills and education score')
             overall = 0.0
 
         parsed_json["overall_score"] = overall
@@ -1107,6 +1113,14 @@ Return ONLY a valid JSON object matching this schema:
         }
 
         logger.info("Unified AI evaluation succeeded. model=%s overall_score=%s", used_model, overall)
+        match_dict['calculation'] = record_calculation(
+            scores=(req_score, exp_score, edu_score, pref_score, proj_score),
+            weights=(w_req, w_exp, w_edu, w_pref, w_proj), preset=preset_name,
+            method='AI-assisted rubric', model=used_model, semantic_score=semantic_score,
+            rubric_total=five_comp_score, blended_score=blended_score, raw_score=raw_calc_score,
+            penalty_multiplier=penalty_multiplier, missing_requirements=missing_must_haves,
+            gates=gates, final_score=overall,
+        )
         return match_dict, insights_dict
     except Exception as e:
         logger.warning("Unified AI response validation failed. error=%s", type(e).__name__)

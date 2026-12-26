@@ -68,6 +68,7 @@ class MatchResult(models.Model):
     matched_skills = models.JSONField(default=list)
     missing_skills = models.JSONField(default=list)
     ai_insights = models.JSONField(default=dict, blank=True, help_text='Grounded AI Recruiter Insights JSON')
+    evaluation_snapshot = models.JSONField(default=dict, blank=True, help_text='Evaluation-time score calculation and supporting evidence')
     explanation = models.TextField(blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
