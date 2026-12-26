@@ -549,3 +549,50 @@ class RecruiterWorkflowTests(TestCase):
         denied = self.client.get(f'/api/applications/{other_app.pk}/workspace/')
         self.assertEqual(denied.status_code, 404)
 
+    def test_applications_list_facets_and_analytics_use_bounded_queries(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from apps.resumes.models import MatchResult
+
+        Application.objects.create(
+            job=self.job,
+            first_name='Jordan',
+            last_name='Lee',
+            email='jordan@example.test',
+            user_id=uuid.uuid4(),
+            status=ApplicationStatus.SHORTLISTED,
+        )
+        MatchResult.objects.create(application=self.application, match_score=88.0)
+        ApplicationActivity.objects.create(
+            application=self.application,
+            kind=ApplicationActivity.Kind.NOTE,
+            actor_id=str(self.recruiter_uuid),
+            actor_name='Recruiter',
+            summary='Initial screening note',
+        )
+
+        with CaptureQueriesContext(connection) as list_queries:
+            list_resp = self.client.get('/api/applications/?page=1&page_size=20')
+        self.assertEqual(list_resp.status_code, 200)
+        self.assertEqual(list_resp.data['facets']['status_counts'].get('SUBMITTED'), 1)
+        self.assertEqual(list_resp.data['facets']['status_counts'].get('SHORTLISTED'), 1)
+        # Facet query should not join unrelated workflow tables
+        facet_sql = [q['sql'] for q in list_queries if 'GROUP BY' in q['sql'] and 'status' in q['sql']]
+        self.assertTrue(facet_sql)
+        self.assertNotIn('applications_recruitertask', facet_sql[0])
+        self.assertNotIn('applications_interviewschedule', facet_sql[0])
+
+        with CaptureQueriesContext(connection) as analytics_queries:
+            analytics_resp = self.client.get('/api/applications/analytics/')
+        self.assertEqual(analytics_resp.status_code, 200)
+        self.assertEqual(analytics_resp.data['total_applications'], 2)
+        self.assertEqual(analytics_resp.data['stage_counts']['SUBMITTED'], 1)
+        self.assertEqual(analytics_resp.data['stage_counts']['SHORTLISTED'], 1)
+        self.assertEqual(analytics_resp.data['score_distribution']['Strong'], 1)
+        self.assertEqual(analytics_resp.data['score_distribution']['Pending'], 1)
+        self.assertEqual(len(analytics_resp.data['needs_attention']['high_match_unreviewed']), 1)
+        self.assertIsNotNone(analytics_resp.data['median_review_hours'])
+        # Should stay well below the previous 11+ sequential queries
+        self.assertLessEqual(len(analytics_queries), 8)
+
+

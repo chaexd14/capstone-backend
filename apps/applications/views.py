@@ -253,14 +253,22 @@ class ApplicationViewSet(viewsets.ModelViewSet):
         queryset = self.filter_queryset(self.get_queryset())
         if is_recruiter(request.user):
             facet_queryset = self._filter_recruiter_collection(
-                self._recruiter_base_queryset().exclude(job__status=JobStatus.ARCHIVED),
+                scope_recruiter_records(
+                    Application.objects.all(),
+                    request.user,
+                    'job__company_id',
+                ).exclude(job__status=JobStatus.ARCHIVED),
                 include_status=False,
             )
+            status_counts = {
+                row['status']: row['count']
+                for row in facet_queryset.order_by().values('status').annotate(count=Count('id'))
+            }
         else:
-            facet_queryset = queryset
-        status_counts = {row['status']: row['count'] for row in (
-            facet_queryset.order_by().values('status').annotate(count=Count('id', distinct=True))
-        )}
+            status_counts = {
+                row['status']: row['count']
+                for row in queryset.order_by().values('status').annotate(count=Count('id', distinct=True))
+            }
         page = self.paginate_queryset(queryset)
         serializer = self.get_serializer(page, many=True)
         return self.paginator.get_paginated_response(
@@ -971,67 +979,93 @@ class ApplicationViewSet(viewsets.ModelViewSet):
         apps = scope_recruiter_records(
             Application.objects.all(), request.user, 'job__company_id'
         ).exclude(job__status=JobStatus.ARCHIVED)
-        total = apps.count()
-        stage_counts = {stage: 0 for stage in ApplicationStatus.values}
-        for row in apps.values('status').annotate(count=Count('id')):
-            stage_counts[row['status']] = row['count']
-        band_aggregate = apps.aggregate(
+        summary_agg = apps.aggregate(
+            total=Count('id'),
+            **{
+                f'status_{stage}': Count('id', filter=Q(status=stage))
+                for stage in ApplicationStatus.values
+            },
             Strong=Count('id', filter=Q(match_result__match_score__gte=85)),
             Good=Count('id', filter=Q(match_result__match_score__gte=70, match_result__match_score__lt=85)),
             Partial=Count('id', filter=Q(match_result__match_score__gte=50, match_result__match_score__lt=70)),
             Weak=Count('id', filter=Q(match_result__match_score__lt=50)),
             Pending=Count('id', filter=Q(match_result__isnull=True) | Q(match_result__match_score__isnull=True)),
         )
-        band_counts = {key: value or 0 for key, value in band_aggregate.items()}
-        rejection_breakdown = {
-            row['rejection_reason']: row['count']
-            for row in apps.filter(status=ApplicationStatus.REJECTED).exclude(rejection_reason='')
-            .values('rejection_reason').annotate(count=Count('id'))
+        total = summary_agg['total'] or 0
+        stage_counts = {
+            stage: summary_agg[f'status_{stage}'] or 0
+            for stage in ApplicationStatus.values
         }
+        band_counts = {
+            key: summary_agg[key] or 0
+            for key in ('Strong', 'Good', 'Partial', 'Weak', 'Pending')
+        }
+        rejection_breakdown = (
+            {
+                row['rejection_reason']: row['count']
+                for row in apps.filter(status=ApplicationStatus.REJECTED).exclude(rejection_reason='')
+                .values('rejection_reason').annotate(count=Count('id'))
+            }
+            if stage_counts[ApplicationStatus.REJECTED] > 0
+            else {}
+        )
         review_latencies_hours = []
         stale_cutoff = now - timedelta(days=5)
 
-        applied_at_by_id = dict(apps.values_list('id', 'applied_at'))
-        first_activities = dict(
-            ApplicationActivity.objects.filter(application_id__in=applied_at_by_id.keys())
-            .values('application_id')
-            .annotate(first_at=Min('created_at'))
-            .values_list('application_id', 'first_at')
-        )
-        for application_id, applied_at in applied_at_by_id.items():
-            first_at = first_activities.get(application_id)
-            if first_at and first_at >= applied_at:
-                review_latencies_hours.append((first_at - applied_at).total_seconds() / 3600.0)
+        if total > 0:
+            latency_rows = (
+                apps.annotate(first_activity_at=Min('activity__created_at'))
+                .filter(first_activity_at__isnull=False)
+                .values_list('applied_at', 'first_activity_at')
+            )
+            for applied_at, first_at in latency_rows:
+                if first_at and applied_at and first_at >= applied_at:
+                    review_latencies_hours.append((first_at - applied_at).total_seconds() / 3600.0)
 
-        high_match_unreviewed = [
-            {
-                'id': row['id'], 'candidate_code': f"TM-{row['id']:04d}",
-                'job_id': row['job_id'], 'job_title': row['job__title'],
-                'match_score': round(row['match_result__match_score']), 'applied_at': row['applied_at'],
-            }
-            for row in apps.filter(
-                status__in=(ApplicationStatus.SUBMITTED, ApplicationStatus.PROCESSING),
-                match_result__match_score__gte=80,
-            ).values('id', 'job_id', 'job__title', 'match_result__match_score', 'applied_at')
-            .order_by('-match_result__match_score', '-applied_at')[:8]
-        ]
-        stale_in_review = [
-            {
-                'id': row['id'], 'candidate_code': f"TM-{row['id']:04d}",
-                'job_id': row['job_id'], 'job_title': row['job__title'],
-                'days_waiting': max(1, (now - row['updated_at']).days),
-            }
-            for row in apps.filter(status=ApplicationStatus.UNDER_REVIEW, updated_at__lt=stale_cutoff)
-            .values('id', 'job_id', 'job__title', 'updated_at').order_by('updated_at')[:8]
-        ]
-        failed_parses = [
-            {
-                'id': row['id'], 'candidate_code': f"TM-{row['id']:04d}",
-                'job_id': row['job_id'], 'job_title': row['job__title'],
-            }
-            for row in apps.filter(resume__processing_status='FAILED')
-            .values('id', 'job_id', 'job__title').order_by('-applied_at')[:8]
-        ]
+        unreviewed_count = (
+            stage_counts[ApplicationStatus.SUBMITTED] + stage_counts[ApplicationStatus.PROCESSING]
+        )
+        high_match_unreviewed = (
+            [
+                {
+                    'id': row['id'], 'candidate_code': f"TM-{row['id']:04d}",
+                    'job_id': row['job_id'], 'job_title': row['job__title'],
+                    'match_score': round(row['match_result__match_score']), 'applied_at': row['applied_at'],
+                }
+                for row in apps.filter(
+                    status__in=(ApplicationStatus.SUBMITTED, ApplicationStatus.PROCESSING),
+                    match_result__match_score__gte=80,
+                ).values('id', 'job_id', 'job__title', 'match_result__match_score', 'applied_at')
+                .order_by('-match_result__match_score', '-applied_at')[:8]
+            ]
+            if unreviewed_count > 0
+            else []
+        )
+        stale_in_review = (
+            [
+                {
+                    'id': row['id'], 'candidate_code': f"TM-{row['id']:04d}",
+                    'job_id': row['job_id'], 'job_title': row['job__title'],
+                    'days_waiting': max(1, (now - row['updated_at']).days),
+                }
+                for row in apps.filter(status=ApplicationStatus.UNDER_REVIEW, updated_at__lt=stale_cutoff)
+                .values('id', 'job_id', 'job__title', 'updated_at').order_by('updated_at')[:8]
+            ]
+            if stage_counts[ApplicationStatus.UNDER_REVIEW] > 0
+            else []
+        )
+        failed_parses = (
+            [
+                {
+                    'id': row['id'], 'candidate_code': f"TM-{row['id']:04d}",
+                    'job_id': row['job_id'], 'job_title': row['job__title'],
+                }
+                for row in apps.filter(resume__processing_status='FAILED')
+                .values('id', 'job_id', 'job__title').order_by('-applied_at')[:8]
+            ]
+            if total > 0
+            else []
+        )
 
         overdue_tasks = scope_recruiter_records(
             RecruiterTask.objects.filter(completed_at__isnull=True, due_at__lt=now)
