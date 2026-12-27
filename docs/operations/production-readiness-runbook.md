@@ -6,7 +6,8 @@ This runbook records the controls that require production-equivalent infrastruct
 
 - Frontend CI: locked install, lint, production-environment contract, production build, and desktop/mobile Playwright smoke tests.
 - Backend CI: locked install, dependency consistency, migration drift, complete Django tests, and `check --deploy`.
-- Protect `main` in both repositories and require every CI job before merge or deployment.
+- Use `main` as the development branch and `deploy-prod` as the production deployment branch in both repositories.
+- Protect `deploy-prod` strictly in both repositories (require Pull Requests from `main`, require every CI job to pass, and disallow direct pushes); keep `main` flexible for ongoing development.
 
 ## Monitoring and alert checks
 

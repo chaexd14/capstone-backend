@@ -2,6 +2,7 @@ services:
   - type: web
     name: capstone-backend
     runtime: docker
+    branch: deploy-prod
     region: singapore
     plan: starter
     autoDeployTrigger: "off"
@@ -54,6 +55,7 @@ services:
   - type: worker
     name: capstone-resume-worker
     runtime: docker
+    branch: deploy-prod
     region: singapore
     plan: starter
     autoDeployTrigger: "off"
