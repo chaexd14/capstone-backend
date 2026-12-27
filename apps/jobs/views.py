@@ -213,11 +213,6 @@ class JobViewSet(viewsets.ModelViewSet):
     def reopen(self, request, pk=None):
         job = self._lock_active_job()
         publish_errors = {}
-        if job.salary_min is None or job.salary_max is None:
-            publish_errors.update({
-                'salary_min': 'Add a monthly salary before reopening this job.',
-                'salary_max': 'Add a monthly salary before reopening this job.',
-            })
         if not job.job_overview or len(job.job_overview.strip()) < 40:
             publish_errors['job_overview'] = 'Add a job overview of at least 40 characters before reopening this job.'
         if publish_errors:
@@ -715,9 +710,7 @@ class ArchivedJobViewSet(viewsets.ModelViewSet):
             job = get_object_or_404(Job.objects.select_for_update(), pk=archived_job.active_job_id)
         if job is not None:
             job.status = JobStatus.PUBLISHED if (
-                job.salary_min is not None
-                and job.salary_max is not None
-                and job.job_overview
+                job.job_overview
                 and len(job.job_overview.strip()) >= 40
             ) else JobStatus.DRAFT
             job.save(update_fields=['status', 'updated_at'])
@@ -738,9 +731,7 @@ class ArchivedJobViewSet(viewsets.ModelViewSet):
                 salary_max=archived_job.salary_max,
                 rubric_weights=archived_job.rubric_weights,
                 status=(JobStatus.PUBLISHED if (
-                    archived_job.salary_min is not None
-                    and archived_job.salary_max is not None
-                    and archived_job.job_overview
+                    archived_job.job_overview
                     and len(archived_job.job_overview.strip()) >= 40
                 ) else JobStatus.DRAFT),
             )

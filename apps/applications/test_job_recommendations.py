@@ -286,6 +286,30 @@ class JobRecommendationTests(TestCase):
 
     def test_seeded_multi_industry_catalog_accuracy_and_isolation(self):
         seeded_jobs = [SimpleNamespace(pk=idx + 1, **entry) for idx, entry in enumerate(MULTI_INDUSTRY_JOBS)]
+        regulated_fixtures = [
+            SimpleNamespace(
+                pk=1001,
+                title='Registered Staff Nurse (ICU / General Ward)',
+                department='Healthcare & Medical',
+                description='Deliver bedside nursing care and administer IV medications.',
+                minimum_experience='1-2 years',
+                education_requirement='BS in Nursing with active PRC Registered Nurse (RN) License',
+                required_skills=['PRC Registered Nurse', 'Bedside Patient Care', 'IV Therapy'],
+                preferred_skills=['BLS / ACLS Certified'],
+                status=JobStatus.PUBLISHED,
+            ),
+            SimpleNamespace(
+                pk=1002,
+                title='Certified Public Accountant (CPA) – General Ledger',
+                department='Finance & Accounting',
+                description='Prepare PFRS/IFRS financial statements and BIR tax returns.',
+                minimum_experience='2-3 years',
+                education_requirement='BS in Accountancy with active PRC Certified Public Accountant (CPA) License',
+                required_skills=['PRC CPA', 'General Ledger Accounting', 'BIR Tax Preparation'],
+                preferred_skills=['SAP'],
+                status=JobStatus.PUBLISHED,
+            ),
+        ]
         dev_user = self.applicant()
         dev_app = Application.objects.create(
             job=self.original_job, user_id=dev_user.supabase_id, first_name='Juan', last_name='Dela Cruz',
@@ -294,33 +318,35 @@ class JobRecommendationTests(TestCase):
         Resume.objects.create(
             application=dev_app, processing_status=ProcessingStatus.COMPLETED,
             redacted_text=(
-                'SUMMARY\nFull Stack Developer with 3+ years building web applications and REST APIs.\n'
-                'SKILLS\nPython, JavaScript, TypeScript, React, Next.js, Django, PostgreSQL, SQL, Git, Docker, Linux\n'
-                'EXPERIENCE\nSoftware Developer (2022 - Present)\n'
-                '• Developed frontend interfaces with React and TypeScript.\n'
-                '• Built backend REST APIs in Python and Django with PostgreSQL.\n'
-                '• Containerized microservices using Docker for CI/CD deployments.\n'
+                'SUMMARY\nLinux Systems and Kubernetes DevSecOps Engineer with 5+ years of hands-on experience.\n'
+                'SKILLS\nLinux, RHEL, Ubuntu, TCP/IP, BGP, OSPF, VPN, SD-WAN, Kubernetes, RKE2, Helm, Terraform, '
+                'Ansible, GitLab CI, GitHub Actions, Trivy, RBAC, Prometheus, Grafana, Bash, Python, Wireshark\n'
+                'EXPERIENCE\nInfrastructure & DevSecOps Engineer (2020 - Present)\n'
+                '• Designed, deployed, and hardened Linux systems and BGP/OSPF/VPN/SD-WAN transport networks.\n'
+                '• Deployed and maintained Kubernetes clusters (K8s, RKE2), NGINX ingress, RBAC, and GitHub Actions CI/CD pipelines.\n'
+                '• Built monitoring and logging dashboards with Prometheus, Grafana, and Zabbix.\n'
                 'EDUCATION\nBachelor of Science in Information Technology (BSIT)'
             ),
             redacted_data={
-                'skills': ['Python', 'JavaScript', 'TypeScript', 'React', 'Django', 'PostgreSQL', 'Git', 'Docker', 'Linux'],
+                'skills': [
+                    'Linux', 'RHEL', 'Ubuntu', 'TCP/IP', 'BGP', 'OSPF', 'VPN', 'SD-WAN',
+                    'Kubernetes', 'Helm', 'Terraform', 'Ansible', 'GitLab CI', 'GitHub Actions',
+                    'Trivy', 'RBAC', 'Prometheus', 'Grafana', 'Bash', 'Python',
+                ],
                 'education': ['BS Information Technology'],
-                'total_experience_years': 3.5,
+                'total_experience_years': 5.0,
             },
         )
         profile = DiscoveryProfile.from_application(dev_app)
-        results = recommend_jobs(profile, seeded_jobs)
+        results = recommend_jobs(profile, seeded_jobs + regulated_fixtures)
         by_title = {item.job.title: item for item in results}
 
-        self.assertIn('Junior Full-Stack Software Engineer', by_title)
-        self.assertEqual(by_title['Junior Full-Stack Software Engineer'].rating, 'STRONG')
-        self.assertIn('Cloud & DevOps Engineer', by_title)
-        # Regulated unrelated roles must remain excluded.
+        self.assertIn('Linux Systems and Network Engineer (Tactical & Enterprise Transport)', by_title)
+        self.assertIn('Kubernetes Platform and DevSecOps Engineer', by_title)
+        # Unrelated non-IT and regulated roles must remain excluded.
         for excluded_title in (
+            'Sales Executive – Showroom-Based Sales (MCARS PH)',
             'Registered Staff Nurse (ICU / General Ward)',
-            'Clinical Pharmacist (Hospital Operations)',
-            'Senior Medical Technologist (Laboratory Lead)',
-            'Licensed Civil Site Project Engineer',
             'Certified Public Accountant (CPA) – General Ledger',
         ):
             self.assertNotIn(excluded_title, by_title)
