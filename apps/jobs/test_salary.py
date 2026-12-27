@@ -41,7 +41,16 @@ class JobSalaryTests(TestCase):
         payload.update(overrides)
         return payload
 
-    def test_published_job_accepts_fixed_and_range_salary(self):
+    def test_published_job_accepts_undisclosed_fixed_and_range_salary(self):
+        undisclosed = self.client.post(
+            "/api/jobs/",
+            self.payload(title="Undisclosed Salary Engineer", salary_min=None, salary_max=None),
+            format="json",
+        )
+        self.assertEqual(undisclosed.status_code, 201)
+        self.assertIsNone(undisclosed.data["salary_min"])
+        self.assertIsNone(undisclosed.data["salary_max"])
+
         ranged = self.client.post("/api/jobs/", self.payload(), format="json")
         self.assertEqual(ranged.status_code, 201)
         self.assertEqual(ranged.data["salary_min"], 50000)
@@ -62,16 +71,30 @@ class JobSalaryTests(TestCase):
         self.assertEqual(draft.status_code, 201)
 
         for overrides in (
-            {"salary_min": None, "salary_max": None},
             {"salary_min": 50000, "salary_max": None},
+            {"salary_min": None, "salary_max": 50000},
             {"salary_min": 75000, "salary_max": 50000},
             {"salary_min": 0, "salary_max": 50000},
         ):
             response = self.client.post("/api/jobs/", self.payload(**overrides), format="json")
             self.assertEqual(response.status_code, 400)
 
-    def test_edit_and_reopen_require_salary(self):
-        legacy = Job.objects.create(
+    def test_edit_and_reopen_allow_undisclosed_salary_when_overview_present(self):
+        undisclosed = Job.objects.create(
+            company=self.company,
+            title="Undisclosed Closed Engineer",
+            department="Engineering",
+            description="Maintain reliable hiring platform services with clean deployment standards.",
+            job_overview="Join the platform engineering team to maintain dependable hiring services for recruiters.",
+            required_skills=["Python"],
+            status=JobStatus.CLOSED,
+        )
+        reopen = self.client.post(f"/api/jobs/{undisclosed.id}/reopen/")
+        self.assertEqual(reopen.status_code, 200)
+        self.assertEqual(reopen.data["status"], JobStatus.PUBLISHED)
+        self.assertIsNone(reopen.data["salary_min"])
+
+        legacy_missing_overview = Job.objects.create(
             company=self.company,
             title="Legacy Engineer",
             department="Engineering",
@@ -79,17 +102,17 @@ class JobSalaryTests(TestCase):
             required_skills=["Python"],
             status=JobStatus.CLOSED,
         )
-        reopen = self.client.post(f"/api/jobs/{legacy.id}/reopen/")
-        self.assertEqual(reopen.status_code, 400)
+        reopen_blocked = self.client.post(f"/api/jobs/{legacy_missing_overview.id}/reopen/")
+        self.assertEqual(reopen_blocked.status_code, 400)
 
         patch = self.client.patch(
-            f"/api/jobs/{legacy.id}/",
+            f"/api/jobs/{legacy_missing_overview.id}/",
             {"status": JobStatus.PUBLISHED},
             format="json",
         )
         self.assertEqual(patch.status_code, 400)
 
-    def test_archive_preserves_salary_and_legacy_restore_becomes_draft(self):
+    def test_archive_preserves_salary_and_restore_rules(self):
         job = Job.objects.create(
             company=self.company,
             title="Paid Engineer",
@@ -105,6 +128,19 @@ class JobSalaryTests(TestCase):
         self.assertEqual(archived_response.status_code, 200)
         self.assertEqual(archived_response.data["salary_min"], 60000)
         self.assertEqual(archived_response.data["salary_max"], 80000)
+
+        undisclosed_archive = ArchivedJob.objects.create(
+            company=self.company,
+            title="Undisclosed Archived Engineer",
+            department="Engineering",
+            description="Maintain reliable archived hiring platform services.",
+            job_overview="Join the platform engineering team to maintain dependable hiring services for recruiters.",
+            required_skills=["Python"],
+        )
+        restored_published = self.client.post(f"/api/archived-jobs/{undisclosed_archive.id}/restore/")
+        self.assertEqual(restored_published.status_code, 201)
+        self.assertEqual(restored_published.data["status"], JobStatus.PUBLISHED)
+        self.assertIsNone(restored_published.data["salary_min"])
 
         legacy_archive = ArchivedJob.objects.create(
             company=self.company,

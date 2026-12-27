@@ -134,11 +134,6 @@ class JobSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"salary_max": "Salary must be greater than zero."})
         if salary_min is not None and salary_max is not None and salary_max < salary_min:
             raise serializers.ValidationError({"salary_max": "Maximum salary must be greater than or equal to minimum salary."})
-        if status_val == JobStatus.PUBLISHED and (salary_min is None or salary_max is None):
-            raise serializers.ValidationError({
-                "salary_min": "Monthly salary is required before publishing a job.",
-                "salary_max": "Monthly salary is required before publishing a job.",
-            })
         if status_val == JobStatus.PUBLISHED and (not job_overview or len(job_overview) < 40):
             raise serializers.ValidationError({
                 "job_overview": "Add a job overview of at least 40 characters before publishing."

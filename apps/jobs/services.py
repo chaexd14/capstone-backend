@@ -111,7 +111,8 @@ def detect_is_regulated_role(title: str, department: str = "", description: str 
     """Checks if a position belongs to a legally regulated, licensed profession in the Philippines."""
     combined = f"{title} {department} {description}".lower()
     regulated_patterns = [
-        r'\b(?:nurse|nursing|physician|doctor|medical|healthcare|hospital)\b',
+        r'\b(?:nurse|nursing|physician|doctor|medical|hospital)\b',
+        r'\bhealthcare\b(?!\s+(?:bpo|accounts?|benefits?|support|insurance|billing|claims)\b)',
         r'\b(?:pharmacist|pharmacy|accountant|cpa|attorney|lawyer|teacher|lpt|architect)\b',
         r'\b(?:medical\s+technologist|rmt|radiologic\s+technologist)\b',
         r'\b(?:civil|mechanical|electrical|electronics|ece|chemical|geodetic|sanitary)\s+(?:\w+\s+)*engineer\b',

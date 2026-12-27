@@ -44,6 +44,33 @@ class JobCalibrationStudioTests(TestCase):
         self.assertTrue(detect_is_regulated_role("Civil Project Engineer", "Construction"))
         self.assertFalse(detect_is_regulated_role("Full Stack Developer", "IT"))
         self.assertFalse(detect_is_regulated_role("Customer Service Specialist", "BPO"))
+        self.assertFalse(
+            detect_is_regulated_role(
+                "BPO Opportunities (Collections, RCM, Financial, Patient Care Coordinator)",
+                "BPO & Customer Support",
+                "Patient Care Coordinator Track: Healthcare BPO and Healthcare Benefits for voice or healthcare account.",
+            )
+        )
+
+    def test_seed_data_command_seeds_five_aurevia_jobs_without_salary(self):
+        from io import StringIO
+        from django.core.management import call_command
+
+        Company.objects.all().delete()
+        out = StringIO()
+        call_command("seed_data", stdout=out)
+        self.assertEqual(Company.objects.count(), 1)
+        company = Company.objects.first()
+        self.assertEqual(company.name, "Aurevia Business Solutions Inc.")
+        self.assertEqual(Job.objects.count(), 5)
+        for job in Job.objects.all():
+            self.assertEqual(job.status, JobStatus.PUBLISHED)
+            self.assertIsNone(job.salary_min)
+            self.assertIsNone(job.salary_max)
+
+        # Idempotent on re-run
+        call_command("seed_data", stdout=out)
+        self.assertEqual(Job.objects.count(), 5)
 
     def test_lint_job_requisition_flags_bias_and_missing_license(self):
         res = lint_job_requisition(
