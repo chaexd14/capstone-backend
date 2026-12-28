@@ -103,20 +103,21 @@ class AccountProfileTests(APITestCase):
     def test_user_can_save_and_clear_default_phone_without_provider_call(self, update_identity):
         response = self.client.patch(
             '/api/auth/me/',
-            {'first_name': 'Alex', 'last_name': 'Santos', 'phone': '+63 917 123 4567'},
+            {'first_name': 'Alex', 'last_name': 'Santos', 'phone': '09171234567'},
             format='json',
         )
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(response.data['user']['phone'], '+63 917 123 4567')
+        self.assertEqual(response.data['user']['phone'], '09171234567')
         update_identity.assert_not_called()
 
-        invalid = self.client.patch(
-            '/api/auth/me/',
-            {'first_name': 'Alex', 'last_name': 'Santos', 'phone': '123'},
-            format='json',
-        )
-        self.assertEqual(invalid.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn('phone', invalid.data)
+        for bad_phone in ('123', '0917123456', '+63 917 123 4567', '0917-123-4567', '0917abc4567', '1234567890123456'):
+            invalid = self.client.patch(
+                '/api/auth/me/',
+                {'first_name': 'Alex', 'last_name': 'Santos', 'phone': bad_phone},
+                format='json',
+            )
+            self.assertEqual(invalid.status_code, status.HTTP_400_BAD_REQUEST, msg=f'Expected rejection for {bad_phone!r}')
+            self.assertIn('phone', invalid.data)
 
         cleared = self.client.patch(
             '/api/auth/me/',

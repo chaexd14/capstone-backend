@@ -324,7 +324,7 @@ class ProfileResumeLibraryTests(APITestCase):
                     "first_name": "Alex",
                     "last_name": "Santos",
                     "email": "alex@example.test",
-                    "phone": "+63 917 555 0101",
+                    "phone": "639175550101",
                     "saved_resume_id": saved.pk,
                 },
                 format="multipart",
@@ -341,7 +341,7 @@ class ProfileResumeLibraryTests(APITestCase):
 
         # Phone was auto-saved on UserRole
         self.role_profile.refresh_from_db()
-        self.assertEqual(self.role_profile.phone, "+63 917 555 0101")
+        self.assertEqual(self.role_profile.phone, "639175550101")
 
     @patch("apps.jobs.views.account_email_is_confirmed", return_value=True)
     @patch("apps.resumes.tasks._schedule_background_drain")
@@ -361,7 +361,7 @@ class ProfileResumeLibraryTests(APITestCase):
                 "first_name": "Alex",
                 "last_name": "Santos",
                 "email": "alex@example.test",
-                "phone": "+63 917 555 0102",
+                "phone": "639175550102",
                 "saved_resume_id": saved_id,
             },
             format="multipart",
@@ -380,7 +380,7 @@ class ProfileResumeLibraryTests(APITestCase):
                 "first_name": "Alex",
                 "last_name": "Santos",
                 "email": "alex@example.test",
-                "phone": "+63 917 555 0102",
+                "phone": "639175550102",
                 "saved_resume_id": saved_id,
             },
             format="multipart",
@@ -404,7 +404,7 @@ class ProfileResumeLibraryTests(APITestCase):
                 "first_name": "Alex",
                 "last_name": "Santos",
                 "email": "alex@example.test",
-                "phone": "+63 917 555 0103",
+                "phone": "639175550103",
                 "saved_resume_id": saved.pk,
             },
             format="multipart",
@@ -415,7 +415,7 @@ class ProfileResumeLibraryTests(APITestCase):
                 "first_name": "Alex",
                 "last_name": "Santos",
                 "email": "alex@example.test",
-                "phone": "+63 917 555 0103",
+                "phone": "639175550103",
                 "saved_resume_id": saved.pk,
             },
             format="multipart",
@@ -456,7 +456,7 @@ class ProfileResumeLibraryTests(APITestCase):
                 "first_name": "Alex",
                 "last_name": "Santos",
                 "email": "alex@example.test",
-                "phone": "+63 917 555 0104",
+                "phone": "639175550104",
                 "resume": SimpleUploadedFile("backend.txt", BACKEND_RESUME_TEXT, content_type="text/plain"),
                 "save_to_profile": "true",
             },
@@ -473,7 +473,7 @@ class ProfileResumeLibraryTests(APITestCase):
                 "first_name": "Alex",
                 "last_name": "Santos",
                 "email": "alex@example.test",
-                "phone": "+63 917 555 0104",
+                "phone": "639175550104",
                 "resume": SimpleUploadedFile("support.txt", SUPPORT_RESUME_TEXT, content_type="text/plain"),
                 "save_to_profile": "false",
                 "replace_profile_resume": "false",
@@ -491,7 +491,7 @@ class ProfileResumeLibraryTests(APITestCase):
                 "first_name": "Alex",
                 "last_name": "Santos",
                 "email": "alex@example.test",
-                "phone": "+63 917 555 0104",
+                "phone": "639175550104",
                 "resume": SimpleUploadedFile("extra.txt", EXTRA_RESUME_TEXT, content_type="text/plain"),
                 "replace_profile_resume": "true",
             },
@@ -518,7 +518,7 @@ class ProfileResumeLibraryTests(APITestCase):
                 "first_name": "Jamie",
                 "last_name": "Reyes",
                 "email": "jamie@example.test",
-                "phone": "+63 917 555 0199",
+                "phone": "639175550199",
                 "saved_resume_id": saved_id,
             },
             format="multipart",

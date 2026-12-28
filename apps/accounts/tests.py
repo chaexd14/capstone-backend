@@ -667,7 +667,7 @@ class Phase2TrustedRoleSecurityTests(TestCase):
                 "first_name": "Real",
                 "last_name": "Applicant",
                 "email": "applicant_real@test.com",
-                "phone": "+63 917 123 4567",
+                "phone": "09171234567",
                 "resume": test_file,
                 "user_id": spoofed_uuid,
             },
