@@ -754,7 +754,7 @@ class UploadLimitsTests(TestCase):
             "first_name": "Test",
             "last_name": "Applicant",
             "email": "cleanup_test@example.com",
-            "phone": "+63 917 123 4567",
+            "phone": "639171234567",
             "resume": test_file,
         })
         self.assertTrue(serializer.is_valid(), serializer.errors)
@@ -797,7 +797,7 @@ class TrackingTokenPublicStatusTests(TestCase):
             first_name="Eve",
             last_name="Secret",
             email="eve_private@test.com",
-            phone="+63 917 999 8888",
+            phone="639179998888",
             status=ApplicationStatus.UNDER_REVIEW,
             tracking_token=self.tracking_uuid
         )
@@ -987,7 +987,7 @@ class TrackingTokenPublicStatusTests(TestCase):
                     "first_name": "Large",
                     "last_name": "Applicant",
                     "email": applicant_user.email,
-                    "phone": "+63 917 123 4567",
+                    "phone": "639171234567",
                     "resume": oversized_pdf,
                 },
                 format="multipart"
@@ -1090,7 +1090,7 @@ class SecurityRemediationFollowupRegressionTests(TestCase):
             "first_name": "Alice",
             "last_name": "Test",
             "email": "alice_followup@test.com",
-            "phone": "+63 917 123 4567",
+            "phone": "639171234567",
         })
         self.assertEqual(res.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
         self.assertIn("not allowed", str(res.data.get("detail", "")).lower())
@@ -1110,7 +1110,7 @@ class SecurityRemediationFollowupRegressionTests(TestCase):
                 "first_name": "Alice",
                 "last_name": "Applicant",
                 "email": self.user_a.email,
-                "phone": "+63 917 123 4567",
+                "phone": "639171234567",
                 "resume": resume_file,
                 "user_id": str(self.applicant_b_uuid),  # Attempted spoof
             },
@@ -1137,7 +1137,7 @@ class SecurityRemediationFollowupRegressionTests(TestCase):
                 "first_name": "Alice",
                 "last_name": "Applicant",
                 "email": self.user_a.email,
-                "phone": "+63 917 123 4567",
+                "phone": "639171234567",
                 "resume": resume_file,
                 "status": "HIRED",
                 "processing_status": "COMPLETED",
@@ -1159,7 +1159,7 @@ class SecurityRemediationFollowupRegressionTests(TestCase):
             first_name="Alice",
             last_name="Applicant",
             email="alice_patch@test.com",
-            phone="+63 917 123 4567",
+            phone="639171234567",
             status=ApplicationStatus.SUBMITTED,
             user_id=self.applicant_a_uuid,
         )
@@ -1191,7 +1191,7 @@ class SecurityRemediationFollowupRegressionTests(TestCase):
                 "first_name": "Alice",
                 "last_name": "Applicant",
                 "email": "alice_closed@test.com",
-                "phone": "+63 917 123 4567",
+                "phone": "639171234567",
                 "resume": resume_file,
             },
             format="multipart"
@@ -1211,7 +1211,7 @@ class SecurityRemediationFollowupRegressionTests(TestCase):
                 "first_name": "Alice",
                 "last_name": "Applicant",
                 "email": self.user_a.email,
-                "phone": "+63 917 123 4567",
+                "phone": "639171234567",
                 "resume": "existing-resume-uuid-or-id",
             }
         )
@@ -1911,7 +1911,7 @@ class FinalSecurityRemediationAndStagingReadinessTests(TestCase):
                 "first_name": "Unbound",
                 "last_name": "Applicant",
                 "email": "unbound_applicant@test.com",
-                "phone": "+63 917 000 1111",
+                "phone": "639170001111",
                 "resume": resume_file,
             },
             format="multipart",
@@ -1950,7 +1950,7 @@ class FinalSecurityRemediationAndStagingReadinessTests(TestCase):
                 "first_name": "Malformed",
                 "last_name": "Identity",
                 "email": "malformed_uuid@test.com",
-                "phone": "+63 917 000 2222",
+                "phone": "639170002222",
                 "resume": resume_file,
             },
             format="multipart",
@@ -1993,7 +1993,7 @@ class FinalSecurityRemediationAndStagingReadinessTests(TestCase):
                 "first_name": "Mapped",
                 "last_name": "Applicant",
                 "email": "mapped_applicant@test.com",
-                "phone": "+63 917 000 3333",
+                "phone": "639170003333",
                 "resume": resume_file,
             },
             format="multipart",

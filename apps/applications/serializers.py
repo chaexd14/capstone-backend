@@ -28,6 +28,7 @@ from apps.resumes.models import (
     ProcessingStatus,
     Resume,
 )
+from apps.accounts.validators import validate_phone_number
 from apps.resumes.serializers import (
     ResumeSerializer,
     ApplicantResumeSerializer,
@@ -36,7 +37,6 @@ from apps.resumes.serializers import (
 )
 
 NAME_PATTERN = re.compile(r"^[^\W\d_][\w\s'.-]*$", re.UNICODE)
-PHONE_CHARS_PATTERN = re.compile(r"^[+\d\s().-]+$")
 
 
 class MatchResultSerializer(serializers.ModelSerializer):
@@ -431,21 +431,7 @@ class ApplicationCreateSerializer(serializers.ModelSerializer):
         return cleaned
 
     def validate_phone(self, value):
-        cleaned = (value or '').strip()
-        if not cleaned:
-            raise serializers.ValidationError(
-                "Phone number is required (for example, +63 917 123 4567)."
-            )
-        if not PHONE_CHARS_PATTERN.match(cleaned):
-            raise serializers.ValidationError(
-                "Phone number can only contain digits, spaces, '+', '-', and parentheses."
-            )
-        digits = re.sub(r"\D", "", cleaned)
-        if len(digits) < 7 or len(digits) > 15:
-            raise serializers.ValidationError(
-                "Enter a valid phone number containing 7 to 15 digits."
-            )
-        return cleaned
+        return validate_phone_number(value, required=True)
 
     def validate_resume_label(self, value):
         return (value or '').strip()

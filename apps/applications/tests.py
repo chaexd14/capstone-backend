@@ -53,7 +53,7 @@ class DuplicateAndValidationApplicationTests(TestCase):
                 "first_name": "Juan",
                 "last_name": "Dela Cruz",
                 "email": "juan.delacruz@example.com",
-                "phone": "+63 917 123 4567",
+                "phone": "09171234567",
                 "resume": resume_file,
             },
             format="multipart"
@@ -100,7 +100,7 @@ class DuplicateAndValidationApplicationTests(TestCase):
                 "first_name": "Juan",
                 "last_name": "Dela Cruz",
                 "email": "juan.delacruz@example.com",
-                "phone": "+63 917 123 4567",
+                "phone": "09171234567",
                 "resume": resume_file1,
             },
             format="multipart"
@@ -115,7 +115,7 @@ class DuplicateAndValidationApplicationTests(TestCase):
                 "first_name": "Juan",
                 "last_name": "Dela Cruz",
                 "email": "JUAN.DELACRUZ@EXAMPLE.COM",
-                "phone": "+63 917 123 4567",
+                "phone": "09171234567",
                 "resume": resume_file2,
             },
             format="multipart"
@@ -169,7 +169,7 @@ class DuplicateAndValidationApplicationTests(TestCase):
                 "first_name": "Pedro",
                 "last_name": "Penduko",
                 "email": self.user.email,
-                "phone": "+63 918 765 4321",
+                "phone": "09187654321",
                 "resume": resume_file1,
             },
             format="multipart"
@@ -184,7 +184,7 @@ class DuplicateAndValidationApplicationTests(TestCase):
                 "first_name": "Pedro",
                 "last_name": "Penduko",
                 "email": self.user.email,
-                "phone": "+63 918 765 4321",
+                "phone": "09187654321",
                 "resume": resume_file2,
             },
             format="multipart"
@@ -210,6 +210,23 @@ class DuplicateAndValidationApplicationTests(TestCase):
         self.assertIn("last_name", data)
         self.assertIn("phone", data)
 
+    def test_phone_requires_at_least_11_digits_numbers_only(self):
+        for bad_phone in ("0917123456", "+63 917 123 4567", "0917-123-4567", "0917 123 4567", "1234567890123456"):
+            resume_file = SimpleUploadedFile("resume.pdf", b"%PDF-1.4 test content", content_type="application/pdf")
+            res = self.client.post(
+                f"/api/jobs/{self.job1.id}/apply/",
+                {
+                    "first_name": "Juan",
+                    "last_name": "Dela Cruz",
+                    "email": self.user.email,
+                    "phone": bad_phone,
+                    "resume": resume_file,
+                },
+                format="multipart",
+            )
+            self.assertEqual(res.status_code, 400, msg=f"Expected 400 for phone {bad_phone!r}")
+            self.assertIn("phone", res.json())
+
     def test_rejects_empty_and_legacy_doc_resume_files(self):
         empty_file = SimpleUploadedFile("empty.pdf", b"", content_type="application/pdf")
         res_empty = self.client.post(
@@ -218,7 +235,7 @@ class DuplicateAndValidationApplicationTests(TestCase):
                 "first_name": "Maria",
                 "last_name": "Clara",
                 "email": self.user.email,
-                "phone": "+63 917 123 4567",
+                "phone": "09171234567",
                 "resume": empty_file,
             },
             format="multipart"
@@ -233,7 +250,7 @@ class DuplicateAndValidationApplicationTests(TestCase):
                 "first_name": "Maria",
                 "last_name": "Clara",
                 "email": self.user.email,
-                "phone": "+63 917 123 4567",
+                "phone": "09171234567",
                 "resume": legacy_doc,
             },
             format="multipart"

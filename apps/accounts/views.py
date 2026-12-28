@@ -1,4 +1,3 @@
-import re
 import unicodedata
 
 from django.contrib.auth import logout
@@ -11,8 +10,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 
 from apps.accounts.models import RoleChoices, UserRole, record_security_event
 from apps.accounts.staff_identity import update_identity_name
-
-PHONE_CHARS_PATTERN = re.compile(r"^[+\d\s().-]+$")
+from apps.accounts.validators import validate_phone_number
 
 
 def validate_profile_name(value):
@@ -28,19 +26,7 @@ def validate_profile_name(value):
 
 
 def validate_profile_phone(value):
-    cleaned = (value or '').strip()
-    if not cleaned:
-        return ''
-    if not PHONE_CHARS_PATTERN.match(cleaned):
-        raise serializers.ValidationError(
-            'Phone number can only contain digits, spaces, "+", "-", and parentheses.'
-        )
-    digits = re.sub(r"\D", "", cleaned)
-    if len(digits) < 7 or len(digits) > 15:
-        raise serializers.ValidationError(
-            'Enter a valid phone number containing 7 to 15 digits.'
-        )
-    return cleaned
+    return validate_phone_number(value, required=False)
 
 
 class AccountProfileSerializer(serializers.Serializer):
